@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
 
       const Stopwatch ancestry_watch;
       const auto ancestors = bench.store.ancestors(lineage.value().current_node,
-                                                   route_provenance::TraversalBounds{});
+                                                   route_provenance::TraversalBounds{64, 0, 0});
       report("ancestry_query", ancestors.has_value() ? ancestors.value().nodes.size() : 0,
              ancestry_watch.milliseconds());
 

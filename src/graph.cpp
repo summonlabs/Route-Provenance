@@ -133,6 +133,13 @@ Status ProvenanceGraph::check_add_edge(ProvenanceNodeId from, ProvenanceNodeId t
       }
     }
   }
+  // Edges point from a record to its causes: parents are outgoing, children are incoming.
+  if (outgoing_count(from) >= limits.max_parents_per_node) {
+    return Status::failure(Outcome::ResourceLimit, "max_parents_per_node reached");
+  }
+  if (incoming_count(to) >= limits.max_children_per_node) {
+    return Status::failure(Outcome::ResourceLimit, "max_children_per_node reached");
+  }
   return Status::ok();
 }
 
@@ -141,8 +148,11 @@ Status ProvenanceGraph::add_edge(const ProvenanceEdge& edge, const Limits& limit
   if (!consistency.is_ok()) {
     return consistency;
   }
-  if (edge.lineage != RouteLineageId{} && !nodes_.empty()) {
-    const auto anchor = nodes_.find(edge.from);
+  if (!edge.id.valid() || !edge.derivation.valid()) {
+    return Status::failure(Outcome::MalformedRequest, "edge identity is not valid");
+  }
+  for (const ProvenanceNodeId endpoint : {edge.from, edge.to}) {
+    const auto anchor = nodes_.find(endpoint);
     if (anchor != nodes_.end() && anchor->second.lineage != edge.lineage) {
       return Status::failure(Outcome::InvalidDerivation, "edge lineage disagrees with its endpoints");
     }
@@ -154,6 +164,9 @@ Status ProvenanceGraph::add_edge(const ProvenanceEdge& edge, const Limits& limit
     }
     return Status::failure(Outcome::Conflict, "derivation edge identity collision with different content");
   }
+  if (derivations_.find(edge.derivation) != derivations_.end()) {
+    return Status::failure(Outcome::Conflict, "derivation identity already belongs to another edge");
+  }
   if (edges_.size() >= limits.max_edges_per_lineage) {
     return Status::failure(Outcome::ResourceLimit, "max_edges_per_lineage reached");
   }
@@ -161,12 +174,6 @@ Status ProvenanceGraph::add_edge(const ProvenanceEdge& edge, const Limits& limit
   const auto to_it = nodes_.find(edge.to);
   if (from_it == nodes_.end() || to_it == nodes_.end()) {
     return Status::failure(Outcome::MissingParent, "edge endpoint is not present in this lineage");
-  }
-  if (incoming_count(edge.to) >= limits.max_parents_per_node) {
-    return Status::failure(Outcome::ResourceLimit, "max_parents_per_node reached");
-  }
-  if (outgoing_count(edge.from) >= limits.max_children_per_node) {
-    return Status::failure(Outcome::ResourceLimit, "max_children_per_node reached");
   }
   const Status cycle = check_add_edge(edge.from, edge.to, limits);
   if (!cycle.is_ok()) {
@@ -252,16 +259,19 @@ Status ProvenanceGraph::traverse(ProvenanceNodeId origin, TraversalDirection dir
                               : (bounds.max_visited < limits.max_visited_nodes ? bounds.max_visited
                                                                                : limits.max_visited_nodes);
 
+  // A depth the caller chose cuts the answer with a mark; reaching the configured depth is a
+  // breached bound like the other two. Every breach still leaves what was reached in out.
+  const bool configured_depth =
+      bounds.max_depth == 0 || bounds.max_depth > limits.max_traversal_depth;
+  std::string breach;
+
   std::set<ProvenanceNodeId> visited;
   std::vector<QueueEntry> queue;
   queue.push_back(QueueEntry{origin, 0});
   visited.insert(origin);
   std::size_t cursor = 0;
-  while (cursor < queue.size()) {
+  while (cursor < queue.size() && !out.truncated) {
     const QueueEntry entry = queue[cursor++];
-    if (entry.depth >= max_depth) {
-      continue;
-    }
     const auto& adjacency_source = direction == TraversalDirection::Outgoing ? outgoing_ : incoming_;
     const auto adjacency = adjacency_source.find(entry.node);
     if (adjacency == adjacency_source.end()) {
@@ -277,17 +287,27 @@ Status ProvenanceGraph::traverse(ProvenanceNodeId origin, TraversalDirection dir
       }
       const ProvenanceNodeId next =
           direction == TraversalDirection::Outgoing ? edge->second.to : edge->second.from;
-      if (!visited.insert(next).second) {
+      if (visited.find(next) != visited.end()) {
         continue;
       }
-      if (visited.size() > max_visited) {
+      if (entry.depth >= max_depth) {
         out.truncated = true;
-        return Status::failure(Outcome::ResourceLimit, "traversal exceeded max_visited_nodes");
+        if (configured_depth) {
+          breach = "traversal exceeded max_traversal_depth";
+        }
+        break;
+      }
+      if (visited.size() >= max_visited) {
+        out.truncated = true;
+        breach = "traversal exceeded max_visited_nodes";
+        break;
       }
       if (queue.size() >= max_results) {
         out.truncated = true;
-        return Status::failure(Outcome::ResourceLimit, "traversal exceeded max_query_results");
+        breach = "traversal exceeded max_query_results";
+        break;
       }
+      visited.insert(next);
       queue.push_back(QueueEntry{next, entry.depth + 1});
     }
   }
@@ -310,6 +330,9 @@ Status ProvenanceGraph::traverse(ProvenanceNodeId origin, TraversalDirection dir
     }
   }
   std::sort(out.edges.begin(), out.edges.end(), edge_id_less);
+  if (!breach.empty()) {
+    return Status::failure(Outcome::ResourceLimit, breach);
+  }
   return Status::ok();
 }
 

@@ -1,5 +1,7 @@
 // Route Provenance - the provenance runtime: publication, authority and currentness.
 #include <algorithm>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,12 +65,32 @@ namespace {
   return encoder.digest("rp.request.v1");
 }
 
+/// True when a live authority of the given epoch has revalidated the record. The epoch is that of
+/// the recorded revalidation, so a later epoch advance makes the record stale again.
+[[nodiscard]] bool revalidated_in_epoch(const ProvenanceGraph& graph, const ProvenanceNode& node,
+                                        CoordinatorEpoch epoch) {
+  if (!node.revalidated) {
+    return false;
+  }
+  for (const ProvenanceEdge& edge : graph.incoming_edges(node.id)) {
+    if (edge.type == EdgeType::Revalidates && edge.authority.publisher.epoch == epoch) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Currentness is a pure function of record state, lineage state, upstream watermarks and
 /// publisher liveness. The check order below is the documented precedence.
-[[nodiscard]] Currentness compute_currentness(const LineageState& state, const ProvenanceNode& node,
+[[nodiscard]] Currentness compute_currentness(const Lineage& lineage, const ProvenanceNode& node,
                                               const DependencyWatermarks& watermarks,
-                                              PublisherLiveness publisher_liveness) noexcept {
-  if (state.lifecycle == LineageLifecycle::Retired || node.lifecycle == NodeLifecycle::Retired) {
+                                              PublisherLiveness publisher_liveness) {
+  const LineageState& state = lineage.state;
+  if (state.lifecycle == LineageLifecycle::Retired || state.lifecycle == LineageLifecycle::Revoked ||
+      node.lifecycle == NodeLifecycle::Retired) {
+    return Currentness::HistoricalOnly;
+  }
+  if (state.lifecycle == LineageLifecycle::Withdrawn && node.is_route_state()) {
     return Currentness::HistoricalOnly;
   }
   switch (node.lifecycle) {
@@ -107,7 +129,8 @@ namespace {
       *bound_epoch != watermarks.epoch.value()) {
     return Currentness::StaleEpoch;
   }
-  if (watermarks.epoch.valid() && node.authority.publisher.epoch != watermarks.epoch) {
+  if (watermarks.epoch.valid() && node.authority.publisher.epoch != watermarks.epoch &&
+      !revalidated_in_epoch(lineage.graph, node, watermarks.epoch)) {
     return Currentness::StaleEpoch;
   }
   if (node.revalidated) {
@@ -267,35 +290,9 @@ std::shared_ptr<Lineage> ProvenanceStore::Impl::find_lineage(RouteLineageId id) 
   return it->second;
 }
 
-std::shared_ptr<Lineage> ProvenanceStore::Impl::acquire_lineage(RouteLineageId id, const LineageKey& key,
-                                                                bool create, bool& created) {
-  created = false;
-  {
-    std::shared_lock<std::shared_mutex> lock(registry_mutex);
-    const auto it = lineages.find(id);
-    if (it != lineages.end()) {
-      return it->second;
-    }
-  }
-  if (!create) {
-    return nullptr;
-  }
-  std::unique_lock<std::shared_mutex> lock(registry_mutex);
-  const auto it = lineages.find(id);
-  if (it != lineages.end()) {
-    return it->second;
-  }
-  if (lineages.size() >= limits.max_lineages) {
-    return nullptr;
-  }
-  auto lineage = std::make_shared<Lineage>();
-  lineage->state.id = id;
-  lineage->state.key = key;
-  lineage->state.lifecycle = LineageLifecycle::Active;
-  lineages.emplace(id, lineage);
-  route_index[key.route] = id;
-  created = true;
-  return lineage;
+std::shared_lock<std::shared_mutex> ProvenanceStore::Impl::share_authority() {
+  const std::lock_guard<std::mutex> gate(authority_gate);
+  return std::shared_lock<std::shared_mutex>(authority_mutex);
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +323,35 @@ void ProvenanceStore::Impl::index_node(const ProvenanceNode& node, RouteLineageI
   publisher_index[node.authority.publisher.publisher].insert(node.id);
 }
 
+void ProvenanceStore::Impl::unindex_bindings(const ProvenanceNode& node) {
+  std::unique_lock<std::shared_mutex> lock(index_mutex);
+  const auto drop = [&node](auto& index, const auto& key) {
+    const auto entry = index.find(key);
+    if (entry != index.end()) {
+      entry->second.erase(node.id);
+      if (entry->second.empty()) {
+        index.erase(entry);
+      }
+    }
+  };
+  if (node.bindings.path.has_value()) {
+    drop(path_index, node.bindings.path->path);
+    drop(path_authority_index, node.bindings.path->generation);
+  }
+  if (node.bindings.planner.has_value()) {
+    drop(path_index, node.bindings.planner->selected_path);
+  }
+  if (node.bindings.policy.has_value()) {
+    drop(policy_index, node.bindings.policy->generation);
+  }
+  if (node.bindings.adaptation.has_value()) {
+    drop(policy_index, node.bindings.adaptation->policy);
+    drop(evidence_index, node.bindings.adaptation->evidence);
+  }
+  drop(boot_index, node.authority.publisher.boot);
+  drop(publisher_index, node.authority.publisher.publisher);
+}
+
 void ProvenanceStore::Impl::index_edge(const ProvenanceEdge& edge) {
   std::unique_lock<std::shared_mutex> lock(index_mutex);
   node_owner.try_emplace(edge.from, edge.lineage);
@@ -344,7 +370,7 @@ void ProvenanceStore::Impl::reevaluate_node(Lineage& lineage, ProvenanceNodeId i
   const PublisherLiveness liveness =
       publisher_state(node->authority.publisher.publisher, node->authority.publisher.boot);
   const DependencyWatermarks marks = read_watermarks();
-  const Currentness currentness = compute_currentness(lineage.state, *node, marks, liveness);
+  const Currentness currentness = compute_currentness(lineage, *node, marks, liveness);
   if (currentness == node->currentness) {
     return;
   }
@@ -358,7 +384,7 @@ void ProvenanceStore::Impl::reevaluate_all(Lineage& lineage) {
   for (const ProvenanceNode& node : nodes) {
     const PublisherLiveness liveness =
         publisher_state(node.authority.publisher.publisher, node.authority.publisher.boot);
-    const Currentness currentness = compute_currentness(lineage.state, node, marks, liveness);
+    const Currentness currentness = compute_currentness(lineage, node, marks, liveness);
     if (currentness == node.currentness) {
       continue;
     }
@@ -376,7 +402,7 @@ Status ProvenanceStore::Impl::reevaluate_nodes(Lineage& lineage, const std::vect
     }
     const PublisherLiveness liveness =
         publisher_state(node->authority.publisher.publisher, node->authority.publisher.boot);
-    const Currentness currentness = compute_currentness(lineage.state, *node, marks, liveness);
+    const Currentness currentness = compute_currentness(lineage, *node, marks, liveness);
     if (currentness == node->currentness) {
       continue;
     }
@@ -414,25 +440,143 @@ void ProvenanceStore::Impl::reevaluate_index(const std::vector<ProvenanceNodeId>
 // The commit pipeline
 // ---------------------------------------------------------------------------
 
+namespace {
+
+/// The record state a correction gives to the replacement. The replacement takes the place of the
+/// corrected record: it neither revives a withdrawn or superseded generation nor turns a
+/// declaration that no route state has linked into a current authority.
+[[nodiscard]] NodeLifecycle replacement_lifecycle(const LineageState& state,
+                                                  const ProvenanceNode& target) noexcept {
+  if (target.is_route_state()) {
+    if (target.id == state.current_node && state.lifecycle == LineageLifecycle::Active) {
+      return NodeLifecycle::Current;
+    }
+    return target.lifecycle == NodeLifecycle::Superseded ? NodeLifecycle::Superseded
+                                                         : NodeLifecycle::Historical;
+  }
+  switch (target.lifecycle) {
+    case NodeLifecycle::Historical:
+    case NodeLifecycle::Superseded:
+    case NodeLifecycle::Declared:
+      return target.lifecycle;
+    case NodeLifecycle::Invalid:
+      return is_declaration_kind(target.kind) ? NodeLifecycle::Declared : NodeLifecycle::Current;
+    default:
+      return NodeLifecycle::Current;
+  }
+}
+
+/// Builds the edge between a record and the target of one requested derivation.
+[[nodiscard]] ProvenanceEdge make_edge(const EdgeSpec& spec, const ProvenanceNode& node,
+                                       const ProvenanceNode& target,
+                                       const AuthorityContext& authority) {
+  ProvenanceEdge edge;
+  edge.lineage = node.lineage;
+  edge.type = spec.type;
+  edge.from = edge_from_new_node(spec.type) ? node.id : target.id;
+  edge.to = edge_from_new_node(spec.type) ? target.id : node.id;
+  edge.reason = spec.reason;
+  edge.source = spec.source;
+  edge.evidence = spec.evidence;
+  edge.authority = authority;
+  if (edge_type_is_successor_relation(spec.type)) {
+    edge.predecessor_route_generation = target.route_generation;
+    edge.successor_route_generation = node.route_generation;
+  }
+  finalize_edge(edge);
+  return edge;
+}
+
+/// True when the requested derivations are exactly those the existing record was published with.
+[[nodiscard]] bool same_derivations(const ProvenanceGraph& graph, const ProvenanceNode& existing,
+                                    const std::vector<EdgeSpec>& specs) {
+  std::set<ProvenanceEdgeId> requested;
+  for (const EdgeSpec& spec : specs) {
+    const ProvenanceNode* target = graph.find_node(spec.target);
+    if (target == nullptr) {
+      return false;
+    }
+    const ProvenanceEdge edge = make_edge(spec, existing, *target, existing.authority);
+    if (graph.find_edge(edge.id) == nullptr) {
+      return false;
+    }
+    requested.insert(edge.id);
+  }
+  std::size_t recorded = 0;
+  for (const ProvenanceEdge& edge : graph.outgoing_edges(existing.id)) {
+    if (edge.authority.publisher == existing.authority.publisher &&
+        edge.authority.attempt == existing.authority.attempt) {
+      recorded += 1;
+    }
+  }
+  return recorded == requested.size();
+}
+
+/// Checks the per-record degree limits for all edges of one publication together. Edges point
+/// from a record to its causes, so parents are outgoing and children are incoming.
+[[nodiscard]] Status check_degrees(const ProvenanceGraph& graph,
+                                   const std::vector<ProvenanceEdge>& edges, const Limits& limits) {
+  std::map<ProvenanceNodeId, std::size_t> parents;
+  std::map<ProvenanceNodeId, std::size_t> children;
+  for (const ProvenanceEdge& edge : edges) {
+    if (graph.outgoing_count(edge.from) + parents[edge.from] >= limits.max_parents_per_node) {
+      return Status::failure(Outcome::ResourceLimit, "max_parents_per_node reached");
+    }
+    if (graph.incoming_count(edge.to) + children[edge.to] >= limits.max_children_per_node) {
+      return Status::failure(Outcome::ResourceLimit, "max_children_per_node reached");
+    }
+    parents[edge.from] += 1;
+    children[edge.to] += 1;
+  }
+  return Status::ok();
+}
+
+}  // namespace
+
 Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& request) {
+  return commit(request, nullptr);
+}
+
+Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& request,
+                                                  const DependencySnapshot* captured) {
+  // Epoch, watermarks and publisher liveness cannot change while the publication is checked and
+  // committed.
+  const std::shared_lock<std::shared_mutex> authority = share_authority();
+  for (;;) {
+    bool retry = false;
+    Result<Publication> result = commit_once(request, captured, retry);
+    if (!retry) {
+      return result;
+    }
+  }
+}
+
+Result<Publication> ProvenanceStore::Impl::commit_once(const NormalizedPublication& request,
+                                                       const DependencySnapshot* captured,
+                                                       bool& retry) {
   // Stage 3: caller identity.
   if (!request.authority.has_identity()) {
     return Result<Publication>::failure(
         Outcome::Unauthorized, "publication requires PublisherId, WorkerBootId, CoordinatorEpoch and attempt");
   }
+
   // Stage 4: epoch.
-  const DependencyWatermarks marks = read_watermarks();
-  if (!marks.epoch.valid()) {
+  const CoordinatorEpoch epoch = read_watermarks().epoch;
+  if (!epoch.valid()) {
     return Result<Publication>::failure(Outcome::StaleEpoch, "store has no current coordinator epoch");
   }
-  if (request.authority.publisher.epoch != marks.epoch) {
+  if (request.authority.publisher.epoch != epoch) {
     return Result<Publication>::failure(Outcome::StaleEpoch, "publication epoch is not the current epoch");
   }
+
   // Stage 5: worker authority.
-  if (!publisher_is_live(request.authority.publisher.publisher, request.authority.publisher.boot)) {
+  const std::optional<PublisherRecord> session =
+      find_publisher(request.authority.publisher.publisher, request.authority.publisher.boot);
+  if (!session.has_value() || !session->live) {
     return Result<Publication>::failure(Outcome::StaleWorker,
                                         "publisher boot is not a live registered session");
   }
+
   // Stage 6: authority scope.
   const RouteLineageId derived = derive_lineage_id(request.key);
   const RouteLineageId lineage_id = request.explicit_lineage.value_or(derived);
@@ -446,14 +590,33 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
         Outcome::Unauthorized, std::string("authority scope does not cover the target: ") +
                                    request.authority.scope.describe());
   }
+  if (!session->scope.permits(scope_target)) {
+    return Result<Publication>::failure(
+        Outcome::Unauthorized, std::string("the registered session does not cover the target: ") +
+                                   session->scope.describe());
+  }
 
-  bool created = false;
-  const std::shared_ptr<Lineage> lineage = acquire_lineage(lineage_id, request.key, true, created);
-  if (lineage == nullptr) {
-    return Result<Publication>::failure(Outcome::ResourceLimit, "max_lineages reached");
+  // A lineage that does not exist yet is built aside and enters the store only with its first
+  // accepted record, so that a refused request leaves no lineage behind.
+  std::shared_ptr<Lineage> lineage = find_lineage(lineage_id);
+  const bool fresh = lineage == nullptr;
+  if (fresh) {
+    lineage = std::make_shared<Lineage>();
+    lineage->state.id = lineage_id;
+    lineage->state.key = request.key;
+    lineage->state.lifecycle = LineageLifecycle::Active;
   }
 
   std::unique_lock<std::shared_mutex> lock(lineage->mutex);
+  const DependencyWatermarks marks = read_watermarks();
+
+  // The dependencies a two-phase publication captured, checked under the lineage lock.
+  if (captured != nullptr) {
+    const Status unchanged = check_captured(*captured, lineage->state, marks);
+    if (!unchanged.is_ok()) {
+      return Result<Publication>::failure(unchanged.outcome(), unchanged.detail());
+    }
+  }
 
   // Stage 7: lineage lifecycle.
   if (lineage->state.lifecycle == LineageLifecycle::Retired) {
@@ -482,7 +645,14 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
   } else {
     // Stage 9: attempt classification.
     const AttemptRecord& record = attempt->second;
-    if (record.request == digest_of_request) {
+    bool same_request = record.request == digest_of_request;
+    if (same_request && request.kind == PublishKind::Link) {
+      // The relation is not part of the stored request digest: it is compared with the edge.
+      const ProvenanceEdge* linked =
+          record.edges.empty() ? nullptr : lineage->graph.find_edge(record.edges.front());
+      same_request = linked != nullptr && linked->type == request.link_type;
+    }
+    if (same_request) {
       Publication publication;
       publication.lineage = lineage_id;
       publication.node = record.node;
@@ -517,24 +687,15 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
       return Result<Publication>::failure(Outcome::StaleRoute,
                                           "route generation is older than the lineage current generation");
     }
-    ProvenanceNodeId existing_generation;
-    {
-      std::shared_lock<std::shared_mutex> index_lock(index_mutex);
-      const auto route_entry = route_generation_index.find(node.route);
-      if (route_entry != route_generation_index.end()) {
-        const auto generation_entry = route_entry->second.find(node.route_generation);
-        if (generation_entry != route_entry->second.end()) {
-          existing_generation = generation_entry->second;
-        }
-      }
-    }
-    if (existing_generation.valid()) {
-      const ProvenanceNode* existing = lineage->graph.find_node(existing_generation);
+    if (request.route_generation == lineage->state.current_route_generation) {
+      // The current record speaks for its generation, also after a correction.
+      const ProvenanceNode* existing = lineage->graph.find_node(lineage->state.current_node);
       if (existing != nullptr) {
         ProvenanceNode probe = node;
         probe.authority.attempt = existing->authority.attempt;
         finalize_node(probe);
-        if (probe.id == existing->id) {
+        if (probe.id == existing->id &&
+            same_derivations(lineage->graph, *existing, request.edges)) {
           Publication publication =
               make_publication(lineage_id, existing->id, {}, lineage->state, marks,
                                existing->lifecycle, existing->currentness);
@@ -548,7 +709,11 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
             Outcome::Conflict, "a different provenance record already exists for this route generation");
       }
     }
-    if (!request.root_reason.has_value() && request.edges.empty()) {
+    const bool has_predecessor =
+        std::any_of(request.edges.begin(), request.edges.end(), [](const EdgeSpec& spec) {
+          return edge_type_is_successor_relation(spec.type);
+        });
+    if (!request.root_reason.has_value() && !has_predecessor) {
       // A route generation that is not a declared root must identify its causal predecessor.
       // The predecessor is never inferred from the generation number.
       return Result<Publication>::failure(
@@ -559,11 +724,9 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
         return Result<Publication>::failure(
             Outcome::InvalidDerivation, "root provenance declared in a lineage that already has route state");
       }
-      for (const EdgeSpec& spec : request.edges) {
-        if (edge_type_is_successor_relation(spec.type)) {
-          return Result<Publication>::failure(Outcome::InvalidDerivation,
-                                              "root provenance cannot carry a successor relation");
-        }
+      if (has_predecessor) {
+        return Result<Publication>::failure(Outcome::InvalidDerivation,
+                                            "root provenance cannot carry a successor relation");
       }
     }
     node.lifecycle = NodeLifecycle::Current;
@@ -591,6 +754,16 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
         return Result<Publication>::failure(
             Outcome::InvalidDerivation, "a compacted summary cannot be corrected; publish a new record");
       }
+      if (target->corrected_by.has_value()) {
+        return Result<Publication>::failure(
+            Outcome::InvalidDerivation, "record has already been corrected; correct its replacement");
+      }
+      if (is_declaration_kind(target->kind)) {
+        const Status declared = check_declaration_bindings(target->kind, request.bindings);
+        if (!declared.is_ok()) {
+          return Result<Publication>::failure(declared.outcome(), declared.detail());
+        }
+      }
       node.kind = target->kind;
       node.route = target->route;
       node.route_generation = target->route_generation;
@@ -598,7 +771,7 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
           request.route_state_digest.is_zero() ? target->route_state_digest : request.route_state_digest;
       node.root_reason = target->root_reason;
       node.corrects = target->id;
-      node.lifecycle = NodeLifecycle::Current;
+      node.lifecycle = replacement_lifecycle(lineage->state, *target);
     } else {
       if (target->lifecycle == NodeLifecycle::Retired || target->lifecycle == NodeLifecycle::Revoked) {
         return Result<Publication>::failure(
@@ -608,6 +781,16 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
           target->id != lineage->state.current_node) {
         return Result<Publication>::failure(
             Outcome::InvalidDerivation, "revalidation target is not the current record of the lineage");
+      }
+      if (request.kind == PublishKind::Revalidation &&
+          !is_valid_lifecycle_transition(target->lifecycle, NodeLifecycle::Current)) {
+        return Result<Publication>::failure(
+            Outcome::InvalidDerivation, "a historical or invalid record cannot be revalidated");
+      }
+      if (request.kind == PublishKind::Withdrawal && target->id != lineage->state.current_node) {
+        // A late withdrawal must not end the generation that replaced its target.
+        return Result<Publication>::failure(
+            Outcome::InvalidDerivation, "withdrawal target is not the current record of the lineage");
       }
       node.kind = NodeKind::AdministrativeAction;
       node.route = target->route;
@@ -637,6 +820,28 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
                                           "policy generation is ahead of the announced authority");
     }
   }
+  if (node.bindings.adaptation.has_value() && marks.policy_generation.valid()) {
+    if (node.bindings.adaptation->policy.value() < marks.policy_generation.value()) {
+      return Result<Publication>::failure(Outcome::StalePolicy,
+                                          "policy generation of the adaptation is superseded");
+    }
+    if (node.bindings.adaptation->policy.value() > marks.policy_generation.value()) {
+      return Result<Publication>::failure(
+          Outcome::InvalidSourceGeneration,
+          "policy generation of the adaptation is ahead of the announced authority");
+    }
+  }
+  if (node.bindings.adaptation.has_value() && marks.evidence_generation.valid()) {
+    if (node.bindings.adaptation->evidence.value() < marks.evidence_generation.value()) {
+      return Result<Publication>::failure(Outcome::StaleEvidence,
+                                          "evidence generation of the adaptation is superseded");
+    }
+    if (node.bindings.adaptation->evidence.value() > marks.evidence_generation.value()) {
+      return Result<Publication>::failure(
+          Outcome::InvalidSourceGeneration,
+          "evidence generation of the adaptation is ahead of the announced authority");
+    }
+  }
   if (node.bindings.convergence.has_value() && marks.plan_generation.valid() &&
       node.bindings.convergence->generation.value() < marks.plan_generation.value()) {
     return Result<Publication>::failure(Outcome::StalePlan, "convergence plan generation is superseded");
@@ -644,6 +849,7 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
 
   // Stage 12: graph validation, in a deterministic order, without any mutation.
   std::vector<ProvenanceEdge> edges;
+  std::vector<ProvenanceEdge> rebound;
   if (request.kind == PublishKind::Link) {
     const ProvenanceNode* from = lineage->graph.find_node(request.link_from);
     const ProvenanceNode* to = lineage->graph.find_node(request.target);
@@ -669,6 +875,18 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
     edge.evidence = request.evidence;
     edge.authority = request.authority;
     finalize_edge(edge);
+    for (const ProvenanceEdge& existing : lineage->graph.outgoing_edges(edge.from)) {
+      // As for records, another attempt with identical content is a duplicate.
+      ProvenanceEdge probe = edge;
+      probe.authority.attempt = existing.authority.attempt;
+      finalize_edge(probe);
+      if (probe.id == existing.id) {
+        return Result<Publication>(Outcome::Duplicate,
+                                   make_publication(lineage_id, from->id, {existing.id}, lineage->state,
+                                                    marks, from->lifecycle, from->currentness),
+                                   "an identical derivation is already recorded");
+      }
+    }
     const Status consistency = validate_edge_consistency(edge);
     if (!consistency.is_ok()) {
       return Result<Publication>(consistency.outcome(), std::nullopt, consistency.detail());
@@ -680,6 +898,10 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
     edges.push_back(std::move(edge));
   } else {
     finalize_node(node);
+    if (lineage->graph.find_node(node.id) != nullptr) {
+      return Result<Publication>::failure(Outcome::Conflict,
+                                          "an identical provenance record is already recorded");
+    }
     for (const EdgeSpec& spec : request.edges) {
       const ProvenanceNode* target = lineage->graph.find_node(spec.target);
       if (target == nullptr) {
@@ -693,24 +915,11 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
         return Result<Publication>::failure(Outcome::MissingParent,
                                             "derivation edge target is not present in this lineage");
       }
-      ProvenanceEdge edge;
-      edge.lineage = lineage_id;
-      edge.type = spec.type;
-      edge.from = edge_from_new_node(spec.type) ? node.id : target->id;
-      edge.to = edge_from_new_node(spec.type) ? target->id : node.id;
-      edge.reason = spec.reason;
-      edge.source = spec.source;
-      edge.evidence = spec.evidence;
-      edge.authority = request.authority;
-      if (edge_type_is_successor_relation(spec.type)) {
-        if (target->kind != NodeKind::RouteGeneration) {
-          return Result<Publication>::failure(Outcome::InvalidDerivation,
-                                              "successor relations must reference route state");
-        }
-        edge.predecessor_route_generation = target->route_generation;
-        edge.successor_route_generation = node.route_generation;
+      if (edge_type_is_successor_relation(spec.type) && target->kind != NodeKind::RouteGeneration) {
+        return Result<Publication>::failure(Outcome::InvalidDerivation,
+                                            "successor relations must reference route state");
       }
-      finalize_edge(edge);
+      ProvenanceEdge edge = make_edge(spec, node, *target, request.authority);
       const Status consistency = validate_edge_consistency(edge);
       if (!consistency.is_ok()) {
         return Result<Publication>(consistency.outcome(), std::nullopt, consistency.detail());
@@ -719,7 +928,26 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
       if (!cycle.is_ok()) {
         return Result<Publication>(cycle.outcome(), std::nullopt, cycle.detail());
       }
-      edges.push_back(std::move(edge));
+      const bool repeated = std::any_of(edges.begin(), edges.end(), [&edge](const ProvenanceEdge& other) {
+        return other.id == edge.id;
+      });
+      if (!repeated) {
+        edges.push_back(std::move(edge));
+      }
+    }
+    if (request.kind == PublishKind::Correction) {
+      // The replacement explains the same route state, so it re-binds the same causal
+      // predecessors; without this the corrected ancestry would be unreachable.
+      for (const ProvenanceEdge& original : lineage->graph.outgoing_edges(request.target)) {
+        if (!edge_type_is_successor_relation(original.type)) {
+          continue;
+        }
+        ProvenanceEdge edge = original;
+        edge.from = node.id;
+        edge.authority = request.authority;
+        finalize_edge(edge);
+        rebound.push_back(std::move(edge));
+      }
     }
   }
 
@@ -727,100 +955,69 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
   if (request.edges.size() > limits.max_batch_size) {
     return Result<Publication>::failure(Outcome::ResourceLimit, "batch exceeds max_batch_size");
   }
-  if (request.kind != PublishKind::Link) {
-    if (lineage->graph.node_count() >= limits.max_nodes_per_lineage) {
-      return Result<Publication>::failure(Outcome::ResourceLimit, "max_nodes_per_lineage reached");
-    }
-    if (lineage->graph.edge_count() + edges.size() > limits.max_edges_per_lineage) {
-      return Result<Publication>::failure(Outcome::ResourceLimit, "max_edges_per_lineage reached");
-    }
-  } else if (lineage->graph.edge_count() >= limits.max_edges_per_lineage) {
+  if (request.kind != PublishKind::Link && lineage->graph.node_count() >= limits.max_nodes_per_lineage) {
+    return Result<Publication>::failure(Outcome::ResourceLimit, "max_nodes_per_lineage reached");
+  }
+  if (lineage->graph.edge_count() + edges.size() + rebound.size() > limits.max_edges_per_lineage) {
     return Result<Publication>::failure(Outcome::ResourceLimit, "max_edges_per_lineage reached");
+  }
+  {
+    std::vector<ProvenanceEdge> added = edges;
+    added.insert(added.end(), rebound.begin(), rebound.end());
+    const Status degrees = check_degrees(lineage->graph, added, limits);
+    if (!degrees.is_ok()) {
+      return Result<Publication>::failure(degrees.outcome(), degrees.detail());
+    }
   }
   if (lineage->state.history_node_count >= limits.max_history_nodes_per_lineage) {
     return Result<Publication>::failure(
         Outcome::ResourceLimit,
         "bounded history reached: compact the lineage or raise max_history_nodes_per_lineage");
   }
+  if (!lineage->state.lineage_generation.try_next().has_value()) {
+    return Result<Publication>::failure(Outcome::ResourceLimit, "lineage generation exhausted");
+  }
   if (attempt == lineage->attempts.end() &&
       lineage->attempts.size() >= limits.max_attempts_per_lineage) {
     return Result<Publication>::failure(Outcome::ResourceLimit, "max_attempts_per_lineage reached");
   }
+  const Status storable = reserve_stored_record(*lineage, request, node, edges);
+  if (!storable.is_ok()) {
+    return Result<Publication>::failure(storable.outcome(), storable.detail());
+  }
 
   // Stage 14: commit.
+  edges.insert(edges.end(), rebound.begin(), rebound.end());
+  ProvenanceGeneration committed_generation;
+  const Status admitted = admit_commit(request, captured, *lineage, fresh ? lineage : nullptr,
+                                       committed_generation, retry);
+  if (!admitted.is_ok()) {
+    release_stored_record(request, node, edges.size());
+    return Result<Publication>::failure(admitted.outcome(), admitted.detail());
+  }
+  // Nothing below can refuse the publication any more.
   std::vector<ProvenanceNodeId> affected;
   Outcome outcome = Outcome::Created;
-
   if (request.kind == PublishKind::Link) {
-    ProvenanceEdge edge;
-    edge.lineage = lineage_id;
-    edge.type = request.link_type;
-    edge.from = request.link_from;
-    edge.to = request.target;
-    if (edge_type_is_successor_relation(edge.type)) {
-      const ProvenanceNode* link_from = lineage->graph.find_node(edge.from);
-      const ProvenanceNode* link_to = lineage->graph.find_node(edge.to);
-      if (link_from == nullptr || link_to == nullptr ||
-          link_from->kind != NodeKind::RouteGeneration ||
-          link_to->kind != NodeKind::RouteGeneration) {
-        return Result<Publication>::failure(Outcome::InvalidDerivation,
-                                            "successor relations connect route state records");
-      }
-      edge.predecessor_route_generation = link_to->route_generation;
-      edge.successor_route_generation = link_from->route_generation;
-    }
-    edge.reason = request.reason;
-    edge.source = request.source;
-    edge.evidence = request.evidence;
-    edge.authority = request.authority;
-    finalize_edge(edge);
-    const Status added = lineage->graph.add_edge(edge, limits);
-    if (!added.is_ok() && added.outcome() != Outcome::Duplicate) {
-      return Result<Publication>(added.outcome(), std::nullopt, added.detail());
-    }
-    outcome = added.outcome() == Outcome::Duplicate ? Outcome::Duplicate : Outcome::Linked;
-    affected.push_back(edge.from);
-    affected.push_back(edge.to);
-    edges.push_back(edge);
+    outcome = Outcome::Linked;
+    affected.push_back(request.link_from);
   } else {
     const Status added = lineage->graph.add_node(node, limits);
     if (!added.is_ok()) {
-      if (added.outcome() == Outcome::Duplicate) {
-        outcome = Outcome::Duplicate;
-      } else {
-        return Result<Publication>(added.outcome(), std::nullopt, added.detail());
-      }
-    }
-    for (ProvenanceEdge& edge : edges) {
-      const Status edge_added = lineage->graph.add_edge(edge, limits);
-      if (!edge_added.is_ok()) {
-        if (edge_added.outcome() == Outcome::Duplicate) {
-          continue;
-        }
-        return Result<Publication>(edge_added.outcome(), std::nullopt, edge_added.detail());
-      }
-      if (outcome == Outcome::Duplicate) {
-        outcome = Outcome::Linked;
-      }
+      return Result<Publication>(added.outcome(), std::nullopt, added.detail());
     }
     affected.push_back(node.id);
-    for (const ProvenanceEdge& edge : edges) {
-      affected.push_back(edge.to);
+  }
+  for (const ProvenanceEdge& edge : edges) {
+    const Status added = lineage->graph.add_edge(edge, limits);
+    if (!added.is_ok()) {
+      return Result<Publication>(added.outcome(), std::nullopt, added.detail());
     }
+    affected.push_back(edge.to);
   }
 
   // Commit bookkeeping.
-  bool generation_ok = true;
-  {
-    std::unique_lock<std::shared_mutex> index_lock(index_mutex);
-    static_cast<void>(next_store_generation(generation_ok));
-  }
-  if (!generation_ok) {
-    return Result<Publication>::failure(Outcome::ResourceLimit, "store generation exhausted");
-  }
-  if (!bump_generation(lineage->state.lineage_generation)) {
-    return Result<Publication>::failure(Outcome::ResourceLimit, "lineage generation exhausted");
-  }
+  static_cast<void>(bump_generation(lineage->state.lineage_generation));
   if (!lineage->state.last_publisher_boot.valid() ||
       lineage->state.last_publisher_boot != request.authority.publisher.boot) {
     static_cast<void>(bump_generation(lineage->state.authority_generation));
@@ -830,11 +1027,6 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
   if (request.kind == PublishKind::RouteState) {
     const ProvenanceNode* previous = lineage->graph.find_node(lineage->state.current_node);
     lineage->state.current_route_generation = request.route_generation;
-    if (request.root_reason.has_value() &&
-        *request.root_reason == RootReason::RecoveredDurableState) {
-      // Recovery publications do not restore live authority on their own.
-      affected.push_back(node.id);
-    }
     if (previous != nullptr && previous->id != node.id) {
       NodeLifecycle next = NodeLifecycle::Historical;
       for (const ProvenanceEdge& edge : edges) {
@@ -851,21 +1043,6 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
     }
     lineage->state.current_node = node.id;
   } else if (request.kind == PublishKind::Correction) {
-    // The replacement explains the same route state, so it re-binds the same causal
-    // predecessors; without this the corrected ancestry would be unreachable.
-    for (const ProvenanceEdge& original : lineage->graph.outgoing_edges(request.target)) {
-      if (!edge_type_is_successor_relation(original.type)) {
-        continue;
-      }
-      ProvenanceEdge rebound = original;
-      rebound.from = node.id;
-      rebound.authority = request.authority;
-      finalize_edge(rebound);
-      const Status added = lineage->graph.add_edge(rebound, limits);
-      if (added.is_ok()) {
-        edges.push_back(rebound);
-      }
-    }
     static_cast<void>(lineage->graph.set_corrected_by(request.target, node.id));
     static_cast<void>(lineage->graph.update_node_state(request.target, NodeLifecycle::Invalid,
                                                        Currentness::HistoricalOnly, false));
@@ -873,7 +1050,6 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
       lineage->state.current_node = node.id;
     }
     affected.push_back(request.target);
-    affected.push_back(node.id);
   } else if (request.kind == PublishKind::Withdrawal) {
     static_cast<void>(lineage->graph.update_node_state(request.target, NodeLifecycle::Historical,
                                                        Currentness::HistoricalOnly, false));
@@ -883,14 +1059,17 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
     static_cast<void>(lineage->graph.update_node_state(request.target, NodeLifecycle::Revoked,
                                                        Currentness::HistoricalOnly, false));
     lineage->state.lifecycle = LineageLifecycle::Revoked;
-    affected.push_back(request.target);
   } else if (request.kind == PublishKind::Retirement) {
     static_cast<void>(lineage->graph.update_node_state(request.target, NodeLifecycle::Retired,
                                                        Currentness::HistoricalOnly, false));
     lineage->state.lifecycle = LineageLifecycle::Retired;
-    affected.push_back(request.target);
   } else if (request.kind == PublishKind::Revalidation) {
-    static_cast<void>(lineage->graph.update_node_state(request.target, NodeLifecycle::Current,
+    // A declaration stays declared until a route state links it.
+    const ProvenanceNode* target = lineage->graph.find_node(request.target);
+    const NodeLifecycle next = target != nullptr && target->lifecycle == NodeLifecycle::Declared
+                                   ? NodeLifecycle::Declared
+                                   : NodeLifecycle::Current;
+    static_cast<void>(lineage->graph.update_node_state(request.target, next,
                                                        Currentness::RevalidationRequired, false));
     static_cast<void>(lineage->graph.mark_revalidated(request.target));
     static_cast<void>(bump_generation(lineage->state.authority_generation));
@@ -899,8 +1078,6 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
     static_cast<void>(lineage->graph.update_node_state(request.target, NodeLifecycle::Invalid,
                                                        Currentness::HistoricalOnly, false));
     affected.push_back(request.target);
-  } else if (request.kind == PublishKind::Declaration) {
-    affected.push_back(node.id);
   }
 
   // Evidence relations promote a declared record to current authority.
@@ -933,36 +1110,16 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
     }
   }
 
-  const Status reevaluated = reevaluate_nodes(*lineage, affected);
-  if (!reevaluated.is_ok()) {
-    return Result<Publication>(reevaluated.outcome(), std::nullopt, reevaluated.detail());
+  if (request.kind == PublishKind::Retirement || request.kind == PublishKind::Revocation) {
+    // The whole lineage lost its authority, linked declarations and earlier actions included.
+    reevaluate_all(*lineage);
+  } else {
+    affected.push_back(lineage->state.current_node);
+    static_cast<void>(reevaluate_nodes(*lineage, affected));
   }
-  static_cast<void>(reevaluate_nodes(*lineage, {lineage->state.current_node}));
 
-  if (outcome != Outcome::Duplicate) {
-    std::unique_lock<std::shared_mutex> index_lock(index_mutex);
-    if (request.kind != PublishKind::Link) {
-      node_owner[node.id] = lineage_id;
-      if (node.kind == NodeKind::RouteGeneration) {
-        route_generation_index[node.route][node.route_generation] = node.id;
-      }
-      if (node.bindings.path.has_value()) {
-        path_index[node.bindings.path->path].insert(node.id);
-        path_authority_index[node.bindings.path->generation].insert(node.id);
-      }
-      if (node.bindings.planner.has_value()) {
-        path_index[node.bindings.planner->selected_path].insert(node.id);
-      }
-      if (node.bindings.policy.has_value()) {
-        policy_index[node.bindings.policy->generation].insert(node.id);
-      }
-      if (node.bindings.adaptation.has_value()) {
-        policy_index[node.bindings.adaptation->policy].insert(node.id);
-        evidence_index[node.bindings.adaptation->evidence].insert(node.id);
-      }
-      boot_index[node.authority.publisher.boot].insert(node.id);
-      publisher_index[node.authority.publisher.publisher].insert(node.id);
-    }
+  if (request.kind != PublishKind::Link) {
+    index_node(node, lineage_id);
   }
 
   AttemptRecord record;
@@ -981,10 +1138,105 @@ Result<Publication> ProvenanceStore::Impl::commit(const NormalizedPublication& r
   lineage->attempts.emplace(attempt_key, record);
   lineage->state.last_mutation_digest = digest_of_request;
 
+  DependencyWatermarks committed = marks;
+  committed.store_generation = committed_generation;
   Publication publication = make_publication(
-      lineage_id, record.node, record.edges, lineage->state, read_watermarks(), record.lifecycle,
+      lineage_id, record.node, record.edges, lineage->state, committed, record.lifecycle,
       record.currentness);
   return Result<Publication>(outcome, std::move(publication), std::string{});
+}
+
+Status ProvenanceStore::Impl::check_captured(const DependencySnapshot& captured,
+                                             const LineageState& state,
+                                             const DependencyWatermarks& marks) const {
+  if (state.current_route_generation != captured.route_generation) {
+    return Status::failure(Outcome::StaleRoute,
+                           "route generation advanced while the derivation was being built");
+  }
+  if (marks.path_authority_generation != captured.path_authority_generation) {
+    return Status::failure(Outcome::StalePathAuthority,
+                           "path authority advanced while the derivation was being built");
+  }
+  if (marks.policy_generation != captured.policy_generation) {
+    return Status::failure(Outcome::StalePolicy, "policy advanced while the derivation was being built");
+  }
+  if (marks.evidence_generation != captured.evidence_generation) {
+    return Status::failure(Outcome::StaleEvidence,
+                           "evidence advanced while the derivation was being built");
+  }
+  if (marks.plan_generation != captured.plan_generation) {
+    return Status::failure(Outcome::StalePlan,
+                           "convergence plan advanced while the derivation was being built");
+  }
+  if (state.lineage_generation != captured.lineage_generation) {
+    return Status::failure(Outcome::StaleLineageGeneration,
+                           "lineage state advanced while the derivation was being built");
+  }
+  if (marks.epoch != captured.epoch) {
+    return Status::failure(Outcome::StaleEpoch,
+                           "coordinator epoch advanced while the derivation was being built");
+  }
+  if (marks.store_generation != captured.store_generation) {
+    return Status::failure(Outcome::StaleStoreGeneration,
+                           "store state advanced while the derivation was being built");
+  }
+  return Status::ok();
+}
+
+Status ProvenanceStore::Impl::admit_commit(const NormalizedPublication& request,
+                                           const DependencySnapshot* captured, const Lineage& lineage,
+                                           const std::shared_ptr<Lineage>& fresh,
+                                           ProvenanceGeneration& committed, bool& retry) {
+  std::unique_lock<std::shared_mutex> registry_lock(registry_mutex, std::defer_lock);
+  if (fresh != nullptr) {
+    // Nobody else can see the new lineage yet, so taking the registry while holding its lock
+    // cannot deadlock.
+    registry_lock.lock();
+    if (lineages.find(lineage.state.id) != lineages.end()) {
+      retry = true;
+      return Status::failure(Outcome::Conflict, "the lineage was created by another publication");
+    }
+    if (lineages.size() >= limits.max_lineages) {
+      return Status::failure(Outcome::ResourceLimit, "max_lineages reached");
+    }
+  }
+  {
+    // Other lineages commit at the same time: the store generation is compared and advanced in
+    // one step.
+    std::unique_lock<std::shared_mutex> index_lock(index_mutex);
+    if (request.authority.expected_provenance_generation.has_value() &&
+        *request.authority.expected_provenance_generation != watermarks.store_generation) {
+      return Status::failure(Outcome::StaleStoreGeneration, "expected store generation is no longer current");
+    }
+    if (captured != nullptr && captured->store_generation != watermarks.store_generation) {
+      return Status::failure(Outcome::StaleStoreGeneration,
+                             "store state advanced while the derivation was being built");
+    }
+    bool advanced = true;
+    static_cast<void>(next_store_generation(advanced));
+    if (!advanced) {
+      return Status::failure(Outcome::ResourceLimit, "store generation exhausted");
+    }
+    committed = watermarks.store_generation;
+  }
+  if (fresh != nullptr) {
+    lineages.emplace(lineage.state.id, fresh);
+    // Several lineages may share a route; the lookup by route answers as after a restart.
+    const auto entry = route_index.try_emplace(lineage.state.key.route, lineage.state.id);
+    if (!entry.second && lineage.state.id < entry.first->second) {
+      entry.first->second = lineage.state.id;
+    }
+  }
+  return Status::ok();
+}
+
+void ProvenanceStore::Impl::release_stored_record(const NormalizedPublication& request,
+                                                  const ProvenanceNode& node, std::size_t edges) {
+  std::unique_lock<std::shared_mutex> lock(index_mutex);
+  if (request.kind != PublishKind::Link) {
+    node_owner.erase(node.id);
+  }
+  stored_edges -= edges;
 }
 
 }  // namespace route_provenance

@@ -3,12 +3,16 @@
 // Hosts one ProvenanceStore, owns publication authority for it and serves publisher and query
 // sessions over a loopback transport. This is a single-coordinator authority model: it is not
 // a consensus protocol and makes no split-brain claim.
-#include <cstdio>
-#include <cstdlib>
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <string>
-#include <thread>
+#include <system_error>
 #include <vector>
 
 #include "route_provenance/runtime.hpp"
@@ -44,24 +48,24 @@ struct Options {
   Limits limits;
 };
 
+/// Accepts a whole decimal number that fits 64 bits, and nothing else.
 [[nodiscard]] bool parse_u64(const std::string& text, std::uint64_t& out) {
-  const std::optional<std::uint64_t> value = [&]() -> std::optional<std::uint64_t> {
-    if (text.empty() || text.size() > 20) {
-      return std::nullopt;
-    }
-    std::uint64_t result = 0;
-    for (const char ch : text) {
-      if (ch < '0' || ch > '9') {
-        return std::nullopt;
-      }
-      result = result * 10U + static_cast<std::uint64_t>(ch - '0');
-    }
-    return result;
-  }();
-  if (!value.has_value()) {
+  const char* const end = text.data() + text.size();
+  std::uint64_t result = 0;
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, result);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end) {
     return false;
   }
-  out = *value;
+  out = result;
+  return true;
+}
+
+[[nodiscard]] bool parse_u32(const std::string& text, std::uint32_t& out) {
+  std::uint64_t parsed = 0;
+  if (!parse_u64(text, parsed) || parsed > std::numeric_limits<std::uint32_t>::max()) {
+    return false;
+  }
+  out = static_cast<std::uint32_t>(parsed);
   return true;
 }
 
@@ -80,11 +84,15 @@ int main(int argc, char** argv) {
   Options options;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    const auto next = [&](std::string& target) {
-      if (i + 1 < argc) {
-        target = argv[++i];
-      }
-    };
+    const bool takes_value = arg == "--store" || arg == "--ready-file" || arg == "--port" ||
+                             arg == "--epoch" || arg == "--publisher" || arg == "--boot" ||
+                             arg == "--max-sessions" || arg == "--max-frame-bytes" ||
+                             arg == "--frame-assembly-ms";
+    if (takes_value && i + 1 >= argc) {
+      std::cerr << "missing value for " << arg << "\n";
+      return 2;
+    }
+    const auto next = [&](std::string& target) { target = argv[++i]; };
     std::string value;
     if (arg == "--store") {
       next(options.store_path);
@@ -124,28 +132,23 @@ int main(int argc, char** argv) {
       options.boot = WorkerBootId::from_value(parsed);
     } else if (arg == "--max-sessions") {
       next(value);
-      std::uint64_t parsed = 0;
-      if (!parse_u64(value, parsed) || parsed == 0) {
+      if (!parse_u32(value, options.limits.max_sessions) || options.limits.max_sessions == 0) {
         std::cerr << "invalid --max-sessions\n";
         return 2;
       }
-      options.limits.max_sessions = static_cast<std::uint32_t>(parsed);
     } else if (arg == "--max-frame-bytes") {
       next(value);
-      std::uint64_t parsed = 0;
-      if (!parse_u64(value, parsed) || parsed == 0) {
+      if (!parse_u32(value, options.limits.max_frame_bytes) || options.limits.max_frame_bytes == 0) {
         std::cerr << "invalid --max-frame-bytes\n";
         return 2;
       }
-      options.limits.max_frame_bytes = static_cast<std::uint32_t>(parsed);
     } else if (arg == "--frame-assembly-ms") {
       next(value);
-      std::uint64_t parsed = 0;
-      if (!parse_u64(value, parsed) || parsed == 0) {
+      if (!parse_u32(value, options.limits.max_frame_assembly_ms) ||
+          options.limits.max_frame_assembly_ms == 0) {
         std::cerr << "invalid --frame-assembly-ms\n";
         return 2;
       }
-      options.limits.max_frame_assembly_ms = static_cast<std::uint32_t>(parsed);
     } else if (arg == "--load") {
       options.load_existing = true;
     } else if (arg == "--no-save-on-exit") {
@@ -165,6 +168,17 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  if (!options.load_existing) {
+    // Starting empty would replace the recorded history and take the epoch back.
+    std::error_code examined;
+    const bool present = std::filesystem::exists(std::filesystem::path(options.store_path), examined);
+    if (present || examined) {
+      std::cerr << "store " << options.store_path
+                << (present ? " exists: start with --load to use it\n" : " cannot be examined\n");
+      return 3;
+    }
+  }
+
   route_provenance::ProvenanceStore store(options.limits);
   bool loaded = false;
   if (options.load_existing) {
@@ -182,7 +196,7 @@ int main(int argc, char** argv) {
         std::cerr << "coordinator epoch exhausted\n";
         return 3;
       }
-      options.epoch = *next;
+      options.epoch = std::max(options.epoch, *next);
     }
   }
 
@@ -214,13 +228,27 @@ int main(int argc, char** argv) {
     return 3;
   }
 
+  // The epoch must be durable before anybody is told about it: otherwise a coordinator that is
+  // killed before its first save would be followed by one with the same epoch.
+  const route_provenance::Status epoch_saved = store.save(options.store_path);
+  if (route_provenance::outcome_is_rejection(epoch_saved.outcome())) {
+    std::cerr << "start failed: cannot save the coordinator epoch: " << epoch_saved.detail() << "\n";
+    static_cast<void>(server.stop());
+    return 3;
+  }
+
   if (!options.ready_file.empty()) {
     std::ofstream ready(options.ready_file, std::ios::binary | std::ios::trunc);
     ready << "port=" << server.port() << "\n";
     ready << "epoch=" << epoch.to_string() << "\n";
     ready << "store=" << options.store_path << "\n";
     ready << "loaded=" << (loaded ? "true" : "false") << "\n";
-    ready.flush();
+    ready.close();
+    if (!ready) {
+      std::cerr << "start failed: cannot write the ready file\n";
+      static_cast<void>(server.stop());
+      return 3;
+    }
   }
   std::cout << "COORDINATOR READY port=" << server.port() << " epoch=" << epoch.to_string()
             << " loaded=" << (loaded ? "true" : "false") << "\n";
@@ -251,8 +279,15 @@ int main(int argc, char** argv) {
     } else if (line.rfind("epoch ", 0) == 0) {
       std::uint64_t parsed = 0;
       if (parse_u64(line.substr(6), parsed) && parsed != 0) {
-        const route_provenance::Status advanced =
+        route_provenance::Status advanced =
             server.advance_epoch(route_provenance::CoordinatorEpoch::from_value(parsed));
+        if (!route_provenance::outcome_is_rejection(advanced.outcome()) &&
+            !route_provenance::outcome_is_stale(advanced.outcome())) {
+          const route_provenance::Status saved = store.save(options.store_path);
+          if (route_provenance::outcome_is_rejection(saved.outcome())) {
+            advanced = saved;
+          }
+        }
         std::cout << "EPOCH outcome=" << route_provenance::to_string(advanced.outcome())
                   << " value=" << parsed << "\n";
       } else {
@@ -261,6 +296,9 @@ int main(int argc, char** argv) {
       std::cout.flush();
     } else if (line == "quit" || line.empty()) {
       break;
+    } else {
+      std::cout << "UNKNOWN_COMMAND " << line << "\n";
+      std::cout.flush();
     }
   }
 
@@ -268,6 +306,10 @@ int main(int argc, char** argv) {
   if (options.save_on_exit) {
     const route_provenance::Status saved = store.save(options.store_path);
     std::cout << "SHUTDOWN SAVE outcome=" << route_provenance::to_string(saved.outcome()) << "\n";
+    if (route_provenance::outcome_is_rejection(saved.outcome())) {
+      std::cerr << "shutdown save failed: " << saved.detail() << "\n";
+      return 3;
+    }
   } else {
     std::cout << "SHUTDOWN\n";
   }

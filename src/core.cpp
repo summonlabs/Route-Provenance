@@ -774,6 +774,17 @@ std::optional<EvidenceField> parse_evidence_field(std::string_view text) noexcep
   return std::nullopt;
 }
 
+namespace {
+
+/// True when the value is one of the documented enumerators. Anything else would be written to
+/// a store file that the loader then refuses.
+template <class Enum>
+[[nodiscard]] bool is_defined(Enum value) noexcept {
+  return to_string(value) != "UNKNOWN";
+}
+
+}  // namespace
+
 Result<EvidenceVector> EvidenceVector::create(std::vector<EvidenceEntry> entries, const Limits& limits) {
   if (entries.size() > limits.max_evidence_entries) {
     return Result<EvidenceVector>::failure(Outcome::ResourceLimit, "evidence vector exceeds max_evidence_entries");
@@ -783,6 +794,9 @@ Result<EvidenceVector> EvidenceVector::create(std::vector<EvidenceEntry> entries
   });
   EvidenceVector vector;
   for (const EvidenceEntry& entry : entries) {
+    if (!is_defined(entry.field)) {
+      return Result<EvidenceVector>::failure(Outcome::MalformedRequest, "evidence field is not defined");
+    }
     if (entry.value == 0) {
       return Result<EvidenceVector>::failure(
           Outcome::InvalidSourceGeneration,
@@ -1043,6 +1057,9 @@ Status validate_bindings(ReasonCode reason, const Bindings& bindings) {
   if (bindings.convergence.has_value()) {
     if (!bindings.convergence->plan.valid()) {
       return Status::failure(Outcome::MalformedRequest, "convergence binding requires a valid ConvergencePlanId");
+    }
+    if (!bindings.convergence->step.valid()) {
+      return Status::failure(Outcome::MalformedRequest, "convergence binding requires a valid ConvergenceStepId");
     }
     const Status status = require_generation(bindings.convergence->generation.value(), "ConvergencePlanGeneration");
     if (!status.is_ok()) {
@@ -1340,6 +1357,11 @@ Status validate_node_consistency(const ProvenanceNode& node) {
   if (!node.lineage.valid()) {
     return Status::failure(Outcome::MalformedRequest, "node requires a valid RouteLineageId");
   }
+  if (!is_defined(node.kind) || !is_defined(node.reason) || !is_defined(node.source) ||
+      !is_defined(node.lifecycle) || !is_defined(node.currentness) ||
+      (node.root_reason.has_value() && !is_defined(*node.root_reason))) {
+    return Status::failure(Outcome::MalformedRequest, "node carries an undefined enumeration value");
+  }
   if (!node.authority.has_identity()) {
     return Status::failure(Outcome::Unauthorized, "node requires a full publisher/boot/epoch/attempt identity");
   }
@@ -1374,6 +1396,9 @@ Status validate_node_consistency(const ProvenanceNode& node) {
 Status validate_edge_consistency(const ProvenanceEdge& edge) {
   if (!edge.lineage.valid()) {
     return Status::failure(Outcome::MalformedRequest, "edge requires a valid RouteLineageId");
+  }
+  if (!is_defined(edge.type) || !is_defined(edge.reason) || !is_defined(edge.source)) {
+    return Status::failure(Outcome::MalformedRequest, "edge carries an undefined enumeration value");
   }
   if (!edge.from.valid() || !edge.to.valid()) {
     return Status::failure(Outcome::MalformedRequest, "edge requires valid endpoints");

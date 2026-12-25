@@ -23,14 +23,6 @@ namespace {
   return bindings;
 }
 
-[[nodiscard]] Bindings policy_bindings(std::uint64_t generation) {
-  Bindings bindings;
-  PolicyBinding binding;
-  binding.generation = PolicyGeneration::from_value(generation);
-  bindings.policy = binding;
-  return bindings;
-}
-
 [[nodiscard]] Bindings adaptation_bindings(std::uint64_t decision, std::uint64_t generation,
                                            std::uint64_t policy, std::uint64_t evidence) {
   Bindings bindings;

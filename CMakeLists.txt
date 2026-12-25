@@ -78,6 +78,7 @@ rp_configure_target(route_provenance)
 
 set_target_properties(route_provenance PROPERTIES
   POSITION_INDEPENDENT_CODE ON
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
   # Alias targets are not exported, so the installed target name is set explicitly. Consumers
@@ -89,6 +90,8 @@ target_include_directories(route_provenance
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 
+find_package(Threads REQUIRED)
+target_link_libraries(route_provenance PUBLIC Threads::Threads)
 if(WIN32)
   target_link_libraries(route_provenance PRIVATE ws2_32)
 endif()
@@ -162,6 +165,9 @@ if(RP_BUILD_TESTS)
   rp_configure_target(rp_tests)
   target_include_directories(rp_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(rp_tests PRIVATE SummonSoftwareLabs::RouteProvenance)
+  if(WIN32)
+    target_link_libraries(rp_tests PRIVATE ws2_32)
+  endif()
   target_compile_definitions(rp_tests PRIVATE
     RP_TEST_SCRATCH_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-scratch"
     RP_TEST_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -176,6 +182,27 @@ if(RP_BUILD_TESTS)
   set(RP_SUITES unit store persistence wire race property adversarial oracle scale distributed)
   foreach(suite ${RP_SUITES})
     add_test(NAME rp_${suite} COMMAND rp_tests --suite ${suite})
+  endforeach()
+  foreach(part storage network store lineage)
+    add_executable(rp_contract_${part}
+      tests/harness.cpp tests/test_contract_${part}.cpp tests/oracle.cpp tests/main.cpp)
+    rp_configure_target(rp_contract_${part})
+    target_include_directories(rp_contract_${part} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(rp_contract_${part} PRIVATE SummonSoftwareLabs::RouteProvenance)
+    if(WIN32)
+      target_link_libraries(rp_contract_${part} PRIVATE ws2_32)
+    endif()
+    target_compile_definitions(rp_contract_${part} PRIVATE
+      RP_TEST_SCRATCH_DIR="${CMAKE_CURRENT_BINARY_DIR}/contract-${part}-scratch"
+      RP_TEST_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    if(RP_BUILD_TOOLS)
+      target_compile_definitions(rp_contract_${part} PRIVATE
+        RP_COORDINATOR_EXE="$<TARGET_FILE:rp_coordinator>"
+        RP_PUBLISHER_EXE="$<TARGET_FILE:rp_publisher>"
+        RP_RPCTL_EXE="$<TARGET_FILE:rpctl>")
+      add_dependencies(rp_contract_${part} rp_coordinator rp_publisher rpctl)
+    endif()
+    add_test(NAME rp_contract_${part} COMMAND rp_contract_${part})
   endforeach()
   if(RP_BUILD_BENCHMARKS)
     add_test(NAME rp_benchmarks COMMAND rp_bench --small)

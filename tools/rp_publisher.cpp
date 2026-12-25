@@ -3,10 +3,16 @@
 // Connects to a coordinator, registers a worker boot, and executes a deterministic script of
 // provenance publications and administrative actions. Output is line-oriented and script
 // friendly so that a harness can synchronise on real process behaviour.
+#include <charconv>
+#include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "route_provenance/runtime.hpp"
@@ -38,16 +44,13 @@ struct Options {
   route_provenance::Limits limits;
 };
 
+/// Accepts a whole decimal number that fits 64 bits, and nothing else.
 [[nodiscard]] bool parse_u64(const std::string& text, std::uint64_t& out) {
-  if (text.empty() || text.size() > 19) {
-    return false;
-  }
+  const char* const end = text.data() + text.size();
   std::uint64_t result = 0;
-  for (const char ch : text) {
-    if (ch < '0' || ch > '9') {
-      return false;
-    }
-    result = result * 10U + static_cast<std::uint64_t>(ch - '0');
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, result);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end) {
+    return false;
   }
   out = result;
   return true;
@@ -68,6 +71,32 @@ struct Options {
   return parts;
 }
 
+/// Reads exactly one number per part of "a:b:c".
+[[nodiscard]] bool parse_parts(const std::string& text, std::initializer_list<std::uint64_t*> out) {
+  const std::vector<std::string> parts = split(text, ':');
+  if (parts.size() != out.size()) {
+    return false;
+  }
+  std::size_t index = 0;
+  for (std::uint64_t* const target : out) {
+    if (!parse_u64(parts[index++], *target)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Reads exactly the numbers that are left on a script line.
+[[nodiscard]] bool read_numbers(std::istringstream& stream, std::initializer_list<std::uint64_t*> out) {
+  std::string token;
+  for (std::uint64_t* const target : out) {
+    if (!(stream >> token) || !parse_u64(token, *target)) {
+      return false;
+    }
+  }
+  return !(stream >> token);
+}
+
 [[nodiscard]] bool parse_key_value(const std::string& token, std::string& key, std::string& value) {
   const std::size_t position = token.find('=');
   if (position == std::string::npos) {
@@ -86,8 +115,15 @@ struct PublisherState {
   route_provenance::RouteGeneration generation;
   route_provenance::ProvenanceNodeId last_node;
   route_provenance::RouteLineageId lineage;
+  /// 4 once any command of the script was refused, failed or could not be understood.
   int exit_code = 0;
   bool registered = false;
+
+  void note(Outcome outcome) {
+    if (outcome != Outcome::Ok && !route_provenance::outcome_is_commit(outcome)) {
+      exit_code = 4;
+    }
+  }
 
   [[nodiscard]] route_provenance::AuthorityContext authority(route_provenance::PublisherId publisher,
                                                             route_provenance::WorkerBootId boot,
@@ -118,6 +154,8 @@ int main(int argc, char** argv) {
     const auto next = [&](std::string& target) {
       if (i + 1 < argc) {
         target = argv[++i];
+      } else {
+        target.clear();
       }
     };
     std::string value;
@@ -211,7 +249,14 @@ int main(int argc, char** argv) {
     }
     std::istringstream stream(line);
     std::string command;
-    stream >> command;
+    if (!(stream >> command)) {
+      continue;
+    }
+    const auto malformed = [&state](const std::string& label) {
+      std::cout << label << " outcome=MALFORMED_REQUEST\n";
+      std::cout.flush();
+      state.note(Outcome::MalformedRequest);
+    };
 
     if (command == "register") {
       RegistrationPayload registration;
@@ -225,6 +270,9 @@ int main(int argc, char** argv) {
         return 4;
       }
       state.registered = ack.value().accepted;
+      if (!state.registered) {
+        state.note(Outcome::SessionRejected);
+      }
       std::cout << "REGISTER accepted=" << (ack.value().accepted ? "true" : "false")
                 << " epoch=" << ack.value().epoch.to_string()
                 << " detail=" << ack.value().detail << "\n";
@@ -239,132 +287,108 @@ int main(int argc, char** argv) {
       bool has_edge = false;
       bool has_predecessor = false;
       route_provenance::EdgeSpec edge;
-      while (stream >> token) {
+      bool understood = true;
+      while (understood && stream >> token) {
         std::string key;
         std::string value;
         if (!parse_key_value(token, key, value)) {
-          continue;
-        }
-        if (key == "gen") {
+          understood = false;
+        } else if (key == "gen") {
           std::uint64_t parsed = 0;
-          static_cast<void>(parse_u64(value, parsed));
+          understood = parse_u64(value, parsed);
           payload.route_generation = route_provenance::RouteGeneration::from_value(parsed);
         } else if (key == "reason") {
           const std::optional<ReasonCode> parsed = route_provenance::parse_reason_code(value);
-          if (parsed.has_value()) {
-            payload.reason = *parsed;
-          }
+          understood = parsed.has_value();
+          payload.reason = parsed.value_or(payload.reason);
         } else if (key == "source") {
           const std::optional<SourceClass> parsed = route_provenance::parse_source_class(value);
-          if (parsed.has_value()) {
-            payload.source = *parsed;
-          }
+          understood = parsed.has_value();
+          payload.source = parsed.value_or(payload.source);
         } else if (key == "root") {
-          const std::optional<route_provenance::RootReason> parsed = route_provenance::parse_root_reason(value);
-          if (parsed.has_value()) {
-            payload.root_reason = *parsed;
-            has_root = true;
-          }
+          payload.root_reason = route_provenance::parse_root_reason(value);
+          understood = payload.root_reason.has_value();
+          has_root = true;
         } else if (key == "path") {
-          const std::vector<std::string> parts = split(value, ':');
-          if (parts.size() == 2) {
-            route_provenance::PathBinding binding;
-            std::uint64_t first = 0;
-            std::uint64_t second = 0;
-            static_cast<void>(parse_u64(parts[0], first));
-            static_cast<void>(parse_u64(parts[1], second));
-            binding.path = route_provenance::PathId::from_value(first);
-            binding.generation = route_provenance::PathAuthorityGeneration::from_value(second);
-            binding.decision_digest = Digest::hash(std::string("path-authority:") + value);
-            payload.bindings.path = binding;
-          }
+          route_provenance::PathBinding binding;
+          std::uint64_t first = 0;
+          std::uint64_t second = 0;
+          understood = parse_parts(value, {&first, &second});
+          binding.path = route_provenance::PathId::from_value(first);
+          binding.generation = route_provenance::PathAuthorityGeneration::from_value(second);
+          binding.decision_digest = Digest::hash(std::string("path-authority:") + value);
+          payload.bindings.path = binding;
         } else if (key == "policy") {
           std::uint64_t parsed = 0;
-          static_cast<void>(parse_u64(value, parsed));
+          understood = parse_u64(value, parsed);
           route_provenance::PolicyBinding binding;
           binding.generation = route_provenance::PolicyGeneration::from_value(parsed);
           payload.bindings.policy = binding;
         } else if (key == "adapt") {
-          const std::vector<std::string> parts = split(value, ':');
-          if (parts.size() == 4) {
-            route_provenance::AdaptationBinding binding;
-            std::uint64_t decision = 0;
-            std::uint64_t generation = 0;
-            std::uint64_t policy = 0;
-            std::uint64_t evidence = 0;
-            static_cast<void>(parse_u64(parts[0], decision));
-            static_cast<void>(parse_u64(parts[1], generation));
-            static_cast<void>(parse_u64(parts[2], policy));
-            static_cast<void>(parse_u64(parts[3], evidence));
-            binding.decision = route_provenance::AdaptationDecisionId::from_value(decision);
-            binding.generation = route_provenance::AdaptationGeneration::from_value(generation);
-            binding.policy = route_provenance::PolicyGeneration::from_value(policy);
-            binding.evidence = route_provenance::EvidenceGeneration::from_value(evidence);
-            binding.decision_digest = Digest::hash(std::string("adaptation:") + value);
-            payload.bindings.adaptation = binding;
-          }
+          route_provenance::AdaptationBinding binding;
+          std::uint64_t decision = 0;
+          std::uint64_t generation = 0;
+          std::uint64_t policy = 0;
+          std::uint64_t evidence = 0;
+          understood = parse_parts(value, {&decision, &generation, &policy, &evidence});
+          binding.decision = route_provenance::AdaptationDecisionId::from_value(decision);
+          binding.generation = route_provenance::AdaptationGeneration::from_value(generation);
+          binding.policy = route_provenance::PolicyGeneration::from_value(policy);
+          binding.evidence = route_provenance::EvidenceGeneration::from_value(evidence);
+          binding.decision_digest = Digest::hash(std::string("adaptation:") + value);
+          payload.bindings.adaptation = binding;
         } else if (key == "conv") {
-          const std::vector<std::string> parts = split(value, ':');
-          if (parts.size() == 3) {
-            route_provenance::ConvergenceBinding binding;
-            std::uint64_t plan = 0;
-            std::uint64_t generation = 0;
-            std::uint64_t step = 0;
-            static_cast<void>(parse_u64(parts[0], plan));
-            static_cast<void>(parse_u64(parts[1], generation));
-            static_cast<void>(parse_u64(parts[2], step));
-            binding.plan = route_provenance::ConvergencePlanId::from_value(plan);
-            binding.generation = route_provenance::ConvergencePlanGeneration::from_value(generation);
-            binding.step = route_provenance::ConvergenceStepId::from_value(step);
-            binding.completion_evidence = Digest::hash(std::string("convergence:") + value);
-            payload.bindings.convergence = binding;
-          }
+          route_provenance::ConvergenceBinding binding;
+          std::uint64_t plan = 0;
+          std::uint64_t generation = 0;
+          std::uint64_t step = 0;
+          understood = parse_parts(value, {&plan, &generation, &step});
+          binding.plan = route_provenance::ConvergencePlanId::from_value(plan);
+          binding.generation = route_provenance::ConvergencePlanGeneration::from_value(generation);
+          binding.step = route_provenance::ConvergenceStepId::from_value(step);
+          binding.completion_evidence = Digest::hash(std::string("convergence:") + value);
+          payload.bindings.convergence = binding;
         } else if (key == "ecmp") {
-          const std::vector<std::string> parts = split(value, ':');
-          if (parts.size() == 3) {
-            route_provenance::EcmpBinding binding;
-            std::uint64_t group = 0;
-            std::uint64_t membership = 0;
-            std::uint64_t assignment = 0;
-            static_cast<void>(parse_u64(parts[0], group));
-            static_cast<void>(parse_u64(parts[1], membership));
-            static_cast<void>(parse_u64(parts[2], assignment));
-            binding.group = route_provenance::EcmpGroupId::from_value(group);
-            binding.membership = route_provenance::MembershipGeneration::from_value(membership);
-            binding.assignment = route_provenance::AssignmentGeneration::from_value(assignment);
-            payload.bindings.ecmp = binding;
-          }
+          route_provenance::EcmpBinding binding;
+          std::uint64_t group = 0;
+          std::uint64_t membership = 0;
+          std::uint64_t assignment = 0;
+          understood = parse_parts(value, {&group, &membership, &assignment});
+          binding.group = route_provenance::EcmpGroupId::from_value(group);
+          binding.membership = route_provenance::MembershipGeneration::from_value(membership);
+          binding.assignment = route_provenance::AssignmentGeneration::from_value(assignment);
+          payload.bindings.ecmp = binding;
         } else if (key == "weight") {
-          const std::vector<std::string> parts = split(value, ':');
-          if (parts.size() == 3) {
-            route_provenance::WeightedPathBinding binding;
-            std::uint64_t set = 0;
-            std::uint64_t policy = 0;
-            std::uint64_t assignment = 0;
-            static_cast<void>(parse_u64(parts[0], set));
-            static_cast<void>(parse_u64(parts[1], policy));
-            static_cast<void>(parse_u64(parts[2], assignment));
-            binding.set = route_provenance::WeightedPathSetId::from_value(set);
-            binding.policy = route_provenance::WeightPolicyGeneration::from_value(policy);
-            binding.assignment = route_provenance::AssignmentGeneration::from_value(assignment);
-            payload.bindings.weighted = binding;
-          }
+          route_provenance::WeightedPathBinding binding;
+          std::uint64_t set = 0;
+          std::uint64_t policy = 0;
+          std::uint64_t assignment = 0;
+          understood = parse_parts(value, {&set, &policy, &assignment});
+          binding.set = route_provenance::WeightedPathSetId::from_value(set);
+          binding.policy = route_provenance::WeightPolicyGeneration::from_value(policy);
+          binding.assignment = route_provenance::AssignmentGeneration::from_value(assignment);
+          payload.bindings.weighted = binding;
         } else if (key == "edge") {
           const std::vector<std::string> parts = split(value, ':');
-          if (parts.size() == 2) {
-            const std::optional<route_provenance::EdgeType> type = route_provenance::parse_edge_type(parts[0]);
-            std::uint64_t target = 0;
-            if (type.has_value() && parse_u64(parts[1], target)) {
-              edge.type = *type;
-              edge.target = route_provenance::ProvenanceNodeId::from_value(target);
-              edge.reason = payload.reason;
-              edge.source = payload.source;
-              has_edge = true;
-            }
+          const std::optional<route_provenance::EdgeType> type =
+              parts.size() == 2 ? route_provenance::parse_edge_type(parts[0]) : std::nullopt;
+          std::uint64_t target = 0;
+          understood = type.has_value() && parse_u64(parts[1], target);
+          if (understood) {
+            edge.type = *type;
+            edge.target = route_provenance::ProvenanceNodeId::from_value(target);
+            has_edge = true;
           }
+        } else {
+          understood = false;
         }
       }
-
+      if (!understood) {
+        malformed("PUBLISH token=" + token);
+        continue;
+      }
+      edge.reason = payload.reason;
+      edge.source = payload.source;
       payload.key.route = state.route;
       payload.key.semantic_key = state.key;
       payload.route_state_digest = Digest::hash("route-state:" + state.key + ":" +
@@ -374,8 +398,6 @@ int main(int argc, char** argv) {
         if (view.has_value() && view.value().current_node.valid()) {
           edge.type = route_provenance::EdgeType::Supersedes;
           edge.target = view.value().current_node;
-          edge.reason = payload.reason;
-          edge.source = payload.source;
           has_edge = true;
           has_predecessor = true;
         }
@@ -391,6 +413,7 @@ int main(int argc, char** argv) {
         state.lineage = result.value().lineage;
         state.generation = payload.route_generation;
       }
+      state.note(result.outcome());
       std::cout << "PUBLISH gen=" << payload.route_generation.to_string()
                 << " outcome=" << route_provenance::to_string(result.outcome())
                 << " node=" << (result.has_value() ? result.value().node.to_string() : "0")
@@ -409,7 +432,12 @@ int main(int argc, char** argv) {
     if (command == "lineage") {
       std::string key;
       std::uint64_t route = 0;
-      stream >> route >> key;
+      std::string number;
+      std::string extra;
+      if (!(stream >> number >> key) || !parse_u64(number, route) || stream >> extra) {
+        malformed("LINEAGE");
+        continue;
+      }
       state.route = route_provenance::RouteId::from_value(route);
       state.key = key;
       state.lineage = route_provenance::derive_lineage_id(route_provenance::LineageKey{state.route, key});
@@ -427,8 +455,9 @@ int main(int argc, char** argv) {
       std::uint64_t a = 0;
       std::uint64_t b = 0;
       std::uint64_t c = 0;
+      bool understood = true;
       if (kind == "path") {
-        stream >> a >> b;
+        understood = read_numbers(stream, {&a, &b});
         payload.kind = route_provenance::NodeKind::PathAuthorization;
         payload.source = SourceClass::PathAuthority;
         route_provenance::PathBinding binding;
@@ -437,7 +466,7 @@ int main(int argc, char** argv) {
         binding.decision_digest = Digest::hash("path-authority:" + std::to_string(a) + ":" + std::to_string(b));
         payload.bindings.path = binding;
       } else if (kind == "planner") {
-        stream >> a >> b >> c;
+        understood = read_numbers(stream, {&a, &b, &c}) && c <= std::numeric_limits<std::uint32_t>::max();
         payload.kind = route_provenance::NodeKind::PlannerCandidate;
         payload.source = SourceClass::PathPlanner;
         route_provenance::PlannerBinding binding;
@@ -449,7 +478,7 @@ int main(int argc, char** argv) {
         payload.bindings.planner = binding;
       } else if (kind == "adaptive") {
         std::uint64_t d = 0;
-        stream >> a >> b >> c >> d;
+        understood = read_numbers(stream, {&a, &b, &c, &d});
         payload.kind = route_provenance::NodeKind::AdaptiveDecision;
         payload.source = SourceClass::AdaptiveRouting;
         route_provenance::AdaptationBinding binding;
@@ -460,7 +489,7 @@ int main(int argc, char** argv) {
         binding.decision_digest = Digest::hash("adaptation:" + std::to_string(a));
         payload.bindings.adaptation = binding;
       } else if (kind == "convergence") {
-        stream >> a >> b >> c;
+        understood = read_numbers(stream, {&a, &b, &c});
         payload.kind = route_provenance::NodeKind::ConvergencePlan;
         payload.source = SourceClass::RouteConvergence;
         route_provenance::ConvergenceBinding binding;
@@ -470,15 +499,17 @@ int main(int argc, char** argv) {
         binding.completion_evidence = Digest::hash("convergence:" + std::to_string(a));
         payload.bindings.convergence = binding;
       } else if (kind == "policy") {
-        stream >> a;
+        understood = read_numbers(stream, {&a});
         payload.kind = route_provenance::NodeKind::PolicyDecision;
         payload.source = SourceClass::Administrative;
         route_provenance::PolicyBinding binding;
         binding.generation = route_provenance::PolicyGeneration::from_value(a);
         payload.bindings.policy = binding;
       } else {
-        std::cout << "DECLARE outcome=MALFORMED_REQUEST\n";
-        std::cout.flush();
+        understood = false;
+      }
+      if (!understood) {
+        malformed("DECLARE");
         continue;
       }
       payload.authority = state.authority(publisher, boot, epoch, route_provenance::AuthorityScope::fabric());
@@ -487,6 +518,7 @@ int main(int argc, char** argv) {
         state.last_node = result.value().node;
         state.lineage = result.value().lineage;
       }
+      state.note(result.outcome());
       std::cout << "DECLARE kind=" << kind << " outcome=" << route_provenance::to_string(result.outcome())
                 << " node=" << (result.has_value() ? result.value().node.to_string() : "0") << "\n";
       std::cout.flush();
@@ -497,16 +529,21 @@ int main(int argc, char** argv) {
       std::string type;
       std::uint64_t from = 0;
       std::uint64_t to = 0;
-      stream >> type >> from >> to;
+      stream >> type;
+      const std::optional<route_provenance::EdgeType> parsed = route_provenance::parse_edge_type(type);
+      if (!parsed.has_value() || !read_numbers(stream, {&from, &to})) {
+        malformed("LINK");
+        continue;
+      }
       route_provenance::LinkPayload payload;
       payload.key.route = state.route;
       payload.key.semantic_key = state.key;
-      const std::optional<route_provenance::EdgeType> parsed = route_provenance::parse_edge_type(type);
-      payload.type = parsed.value_or(route_provenance::EdgeType::AuthorizedBy);
+      payload.type = *parsed;
       payload.from = route_provenance::ProvenanceNodeId::from_value(from);
       payload.to = route_provenance::ProvenanceNodeId::from_value(to);
       payload.authority = state.authority(publisher, boot, epoch, route_provenance::AuthorityScope::fabric());
       const route_provenance::Result<route_provenance::Publication> result = client.link(payload);
+      state.note(result.outcome());
       std::cout << "LINK outcome=" << route_provenance::to_string(result.outcome()) << "\n";
       std::cout.flush();
       continue;
@@ -514,7 +551,10 @@ int main(int argc, char** argv) {
 
     const auto administrative = [&](route_provenance::MessageId message, ReasonCode reason) {
       std::uint64_t target = 0;
-      stream >> target;
+      if (!read_numbers(stream, {&target})) {
+        malformed("ADMIN op=" + std::string(route_provenance::to_string(message)));
+        return;
+      }
       route_provenance::AdministrativePayload payload;
       payload.key.route = state.route;
       payload.key.semantic_key = state.key;
@@ -525,6 +565,7 @@ int main(int argc, char** argv) {
       payload.allow_non_current_target = true;
       const route_provenance::Result<route_provenance::Publication> result =
           client.administrative(message, payload);
+      state.note(result.outcome());
       std::cout << "ADMIN op=" << route_provenance::to_string(message)
                 << " outcome=" << route_provenance::to_string(result.outcome())
                 << " node=" << (result.has_value() ? result.value().node.to_string() : "0") << "\n";
@@ -553,7 +594,10 @@ int main(int argc, char** argv) {
     }
     if (command == "correct") {
       std::uint64_t target = 0;
-      stream >> target;
+      if (!read_numbers(stream, {&target})) {
+        malformed("ADMIN op=CORRECT");
+        continue;
+      }
       route_provenance::CorrectionPayload payload;
       payload.key.route = state.route;
       payload.key.semantic_key = state.key;
@@ -561,6 +605,7 @@ int main(int argc, char** argv) {
       payload.source = SourceClass::Administrative;
       payload.authority = state.authority(publisher, boot, epoch, route_provenance::AuthorityScope::fabric());
       const route_provenance::Result<route_provenance::Publication> result = client.correct(payload);
+      state.note(result.outcome());
       std::cout << "ADMIN op=CORRECT outcome=" << route_provenance::to_string(result.outcome())
                 << " node=" << (result.has_value() ? result.value().node.to_string() : "0") << "\n";
       std::cout.flush();
@@ -569,9 +614,13 @@ int main(int argc, char** argv) {
 
     if (command == "query-lineage") {
       std::uint64_t id = 0;
-      stream >> id;
+      if (!read_numbers(stream, {&id})) {
+        malformed("LINEAGE");
+        continue;
+      }
       const route_provenance::Result<route_provenance::LineageView> view =
           client.query_lineage(route_provenance::RouteLineageId::from_value(id));
+      state.note(view.outcome());
       if (view.has_value()) {
         std::cout << "LINEAGE id=" << view.value().id.to_string()
                   << " lifecycle=" << route_provenance::to_string(view.value().lifecycle)
@@ -591,11 +640,15 @@ int main(int argc, char** argv) {
 
     if (command == "cause") {
       std::uint64_t node = 0;
-      stream >> node;
+      if (!read_numbers(stream, {&node})) {
+        malformed("CAUSE");
+        continue;
+      }
       route_provenance::QueryPayload query;
       query.node = route_provenance::ProvenanceNodeId::from_value(node);
       query.mode = route_provenance::ExplainMode::FullAncestry;
       const route_provenance::Result<route_provenance::Explanation> explanation = client.query_cause(query);
+      state.note(explanation.outcome());
       if (explanation.has_value()) {
         std::cout << "CAUSE subject=" << explanation.value().subject.to_string()
                   << " steps=" << explanation.value().steps.size()
@@ -619,12 +672,16 @@ int main(int argc, char** argv) {
 
     if (command == "ancestry") {
       std::uint64_t node = 0;
-      stream >> node;
+      if (!read_numbers(stream, {&node})) {
+        malformed("ANCESTRY");
+        continue;
+      }
       route_provenance::QueryPayload query;
       query.node = route_provenance::ProvenanceNodeId::from_value(node);
       query.direction = route_provenance::TraversalDirection::Outgoing;
       const route_provenance::Result<std::vector<route_provenance::ProvenanceNode>> nodes =
           client.query_traversal(query);
+      state.note(nodes.outcome());
       std::cout << "ANCESTRY outcome=" << route_provenance::to_string(nodes.outcome())
                 << " count=" << (nodes.has_value() ? nodes.value().size() : 0) << "\n";
       std::cout.flush();
@@ -633,9 +690,13 @@ int main(int argc, char** argv) {
 
     if (command == "snapshot") {
       std::uint64_t id = 0;
-      stream >> id;
+      if (!read_numbers(stream, {&id})) {
+        malformed("SNAPSHOT");
+        continue;
+      }
       const route_provenance::Result<route_provenance::Snapshot> snapshot =
           client.query_snapshot(route_provenance::RouteLineageId::from_value(id));
+      state.note(snapshot.outcome());
       std::cout << "SNAPSHOT outcome=" << route_provenance::to_string(snapshot.outcome())
                 << " nodes=" << (snapshot.has_value() ? snapshot.value().nodes.size() : 0)
                 << " edges=" << (snapshot.has_value() ? snapshot.value().edges.size() : 0)
@@ -647,7 +708,10 @@ int main(int argc, char** argv) {
 
     if (command == "advance-path" || command == "advance-policy" || command == "advance-evidence") {
       std::uint64_t value = 0;
-      stream >> value;
+      if (!read_numbers(stream, {&value})) {
+        malformed("NOTIFY op=" + command);
+        continue;
+      }
       route_provenance::DependencyPayload payload;
       payload.notification.authority =
           state.authority(publisher, boot, epoch, route_provenance::AuthorityScope::fabric());
@@ -665,6 +729,7 @@ int main(int argc, char** argv) {
             route_provenance::EvidenceGeneration::from_value(value);
       }
       const route_provenance::Status status = client.notify_dependency(payload);
+      state.note(status.outcome());
       std::cout << "NOTIFY op=" << command
                 << " outcome=" << route_provenance::to_string(status.outcome()) << "\n";
       std::cout.flush();
@@ -673,6 +738,7 @@ int main(int argc, char** argv) {
 
     if (command == "watermarks") {
       const route_provenance::Result<route_provenance::DependencyWatermarks> marks = client.watermarks();
+      state.note(marks.outcome());
       if (marks.has_value()) {
         std::cout << "WATERMARKS store=" << marks.value().store_generation.to_string()
                   << " path=" << marks.value().path_authority_generation.to_string()
@@ -710,11 +776,15 @@ int main(int argc, char** argv) {
       break;
     }
 
+    state.note(Outcome::MalformedRequest);
     std::cout << "UNKNOWN_COMMAND " << command << "\n";
     std::cout.flush();
   }
 
   std::cout << "PUBLISHER_DONE\n";
   std::cout.flush();
+  if (!std::cout) {
+    return 5;
+  }
   return state.exit_code;
 }

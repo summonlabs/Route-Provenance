@@ -199,7 +199,8 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 Suites: `unit`, `store`, `persistence`, `wire`, `race`, `property`, `adversarial`, `oracle`,
-`scale` and `distributed` (real processes). No test timeout is configured anywhere: every bounded
+`scale` and `distributed` (real processes). The four `rp_contract_*` programs hold one case for
+each promise of this document that was once broken. No test timeout is configured anywhere: every bounded
 wait inside the suites fails explicitly with a diagnostic instead of hanging.
 
 ## Install and consume
@@ -232,9 +233,10 @@ Nine examples use the public API only and are registered as tests:
 * `rp_publisher --connect <ip:port> --publisher N --boot N --epoch N --script <file>` — executes
   a deterministic publication script.
 * `rpctl version | store inspect | lineage list|show | provenance show | ancestry | descendants |
-  cause | snapshot | diff` — read-only against a store file, or online against a coordinator;
-  mutation commands require a live coordinator because publication authority is not a local
-  privilege. Output is one `key=value` record per line with no timestamps.
+  cause | snapshot | diff` — read-only against a store file, or online against a coordinator
+  (`store inspect`, `lineage list` and `diff` read store files only); mutation commands require
+  a live coordinator because publication authority is not a local privilege. Output is one
+  `key=value` record per line with no timestamps.
 
 ## Ownership, lifetime and thread safety
 

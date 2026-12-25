@@ -1,7 +1,12 @@
 // Route Provenance - queries, snapshots, diffs, explanations, compaction and statistics.
 #include <algorithm>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "route_provenance/version.hpp"
@@ -361,11 +366,7 @@ Result<Explanation> ProvenanceStore::explain(const ExplainRequest& request) cons
 
   TraversalBounds bounds;
   bounds.max_depth = request.max_depth;
-  bounds.max_results = request.max_nodes;
-  bounds.max_visited = request.max_nodes == 0 ? impl_->limits.max_visited_nodes
-                                              : (request.max_nodes > impl_->limits.max_visited_nodes
-                                                     ? request.max_nodes
-                                                     : impl_->limits.max_visited_nodes);
+  // max_nodes cuts the steps below, nearest cause first; the walk keeps the configured bounds.
   if (request.mode == ExplainMode::ImmediateCause && bounds.max_depth == 0) {
     bounds.max_depth = 1;
   }
@@ -379,6 +380,7 @@ Result<Explanation> ProvenanceStore::explain(const ExplainRequest& request) cons
     }
     explanation.truncated = true;
   }
+  explanation.truncated = explanation.truncated || (traversal.truncated && (request.mode != ExplainMode::ImmediateCause || request.max_depth != 0));
 
   std::map<ProvenanceNodeId, std::uint32_t> depth_of;
   for (const TraversalEntry& entry : traversal.nodes) {
@@ -425,8 +427,10 @@ Result<Explanation> ProvenanceStore::explain(const ExplainRequest& request) cons
     }
     return left.first.edge < right.first.edge;
   });
+  // The caller may narrow the explanation but never widen it beyond the configured limit.
   const std::uint32_t max_steps =
-      request.max_nodes == 0 ? impl_->limits.max_explanation_nodes : request.max_nodes;
+      request.max_nodes == 0 ? impl_->limits.max_explanation_nodes
+                             : std::min(request.max_nodes, impl_->limits.max_explanation_nodes);
   for (const auto& entry : steps) {
     if (explanation.steps.size() >= max_steps) {
       explanation.truncated = true;
@@ -454,6 +458,9 @@ Result<Explanation> ProvenanceStore::explain(const ExplainRequest& request) cons
     nested.add_u16(7, static_cast<std::uint16_t>(step.currentness));
     encoder.add_nested(8, nested);
   }
+  encoder.add_bool(9, explanation.truncated);
+  encoder.add_u16(10, static_cast<std::uint16_t>(explanation.subject_lifecycle));
+  encoder.add_u16(11, static_cast<std::uint16_t>(explanation.subject_currentness));
   explanation.digest = encoder.digest("rp.explanation.v1");
   return Result<Explanation>::ok(std::move(explanation));
 }
@@ -602,8 +609,9 @@ Result<Snapshot> ProvenanceStore::snapshot(RouteLineageId id, SnapshotOptions op
   snapshot.current_node = lineage->state.current_node;
   snapshot.lineage_generation = lineage->state.lineage_generation;
   snapshot.authority_generation = lineage->state.authority_generation;
-  snapshot.store_generation = impl_->read_watermarks().store_generation;
-  snapshot.coordinator_epoch = impl_->read_watermarks().epoch;
+  const DependencyWatermarks marks = impl_->read_watermarks();
+  snapshot.store_generation = marks.store_generation;
+  snapshot.coordinator_epoch = marks.epoch;
   const ProvenanceNode* current = lineage->graph.find_node(lineage->state.current_node);
   snapshot.current_currentness = current != nullptr ? current->currentness : Currentness::HistoricalOnly;
   snapshot.nodes = lineage->graph.nodes_in_order();
@@ -617,6 +625,19 @@ Result<Snapshot> ProvenanceStore::snapshot(RouteLineageId id, SnapshotOptions op
   }
   if (options.include_edges) {
     snapshot.edges = lineage->graph.edges_in_order();
+    if (!options.include_historical) {
+      // An edge to a record that was left out would point nowhere.
+      std::set<ProvenanceNodeId> included;
+      for (const ProvenanceNode& node : snapshot.nodes) {
+        included.insert(node.id);
+      }
+      snapshot.edges.erase(std::remove_if(snapshot.edges.begin(), snapshot.edges.end(),
+                                          [&included](const ProvenanceEdge& edge) {
+                                            return included.count(edge.from) == 0 ||
+                                                   included.count(edge.to) == 0;
+                                          }),
+                           snapshot.edges.end());
+    }
   }
   snapshot.digest = lineage->graph.digest(lineage->state);
   snapshot.id = SnapshotId::from_value(derive_id(snapshot.digest));
@@ -694,11 +715,15 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
     return Result<CompactResult>::failure(Outcome::Unauthorized,
                                           "compaction requires a full publisher identity");
   }
+  // As for a publication, the authority of the caller cannot end while the records change.
+  const std::shared_lock<std::shared_mutex> shared = impl_->share_authority();
   const DependencyWatermarks marks = impl_->read_watermarks();
   if (!marks.epoch.valid() || authority.publisher.epoch != marks.epoch) {
     return Result<CompactResult>::failure(Outcome::StaleEpoch, "compaction epoch is not current");
   }
-  if (!impl_->publisher_is_live(authority.publisher.publisher, authority.publisher.boot)) {
+  const std::optional<PublisherRecord> session =
+      impl_->find_publisher(authority.publisher.publisher, authority.publisher.boot);
+  if (!session.has_value() || !session->live) {
     return Result<CompactResult>::failure(Outcome::StaleWorker,
                                           "compaction requires a live administrative session");
   }
@@ -708,9 +733,14 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
   }
   std::unique_lock<std::shared_mutex> lock(lineage->mutex);
   const ScopeTarget target{RoutingNamespaceId{}, id, lineage->state.key.route};
-  if (!authority.scope.permits(target)) {
+  if (!authority.scope.permits(target) || !session->scope.permits(target)) {
     return Result<CompactResult>::failure(Outcome::Unauthorized,
                                           "compaction authority scope does not cover the lineage");
+  }
+  if (authority.expected_lineage_generation.has_value() &&
+      *authority.expected_lineage_generation != lineage->state.lineage_generation) {
+    return Result<CompactResult>::failure(Outcome::StaleLineageGeneration,
+                                          "expected lineage generation is no longer current");
   }
 
   // Records that the present explanation still needs are never pruned.
@@ -721,17 +751,26 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
       protected_nodes.insert(node.id);
     }
   }
-  TraversalResult ancestry;
   if (lineage->state.current_node.valid()) {
-    TraversalBounds bounds;
-    bounds.max_depth = options.retain_explanation_depth == 0 ? impl_->limits.max_traversal_depth
-                                                             : options.retain_explanation_depth;
-    static_cast<void>(lineage->graph.traverse(lineage->state.current_node,
-                                              TraversalDirection::Outgoing, bounds, impl_->limits,
-                                              ancestry, nullptr));
-    for (const TraversalEntry& entry : ancestry.nodes) {
-      protected_nodes.insert(entry.node.id);
+    // Walked here without the query bounds: a walk they cut short would leave needed records
+    // unprotected. The lineage itself bounds it.
+    const std::uint32_t retained = options.retain_explanation_depth == 0
+                                       ? impl_->limits.max_traversal_depth
+                                       : options.retain_explanation_depth;
+    std::set<ProvenanceNodeId> reached{lineage->state.current_node};
+    std::vector<ProvenanceNodeId> level{lineage->state.current_node};
+    for (std::uint32_t depth = 0; depth < retained && !level.empty(); ++depth) {
+      std::vector<ProvenanceNodeId> causes;
+      for (const ProvenanceNodeId record : level) {
+        for (const ProvenanceEdge& edge : lineage->graph.outgoing_edges(record)) {
+          if (reached.insert(edge.to).second) {
+            causes.push_back(edge.to);
+          }
+        }
+      }
+      level = std::move(causes);
     }
+    protected_nodes.insert(reached.begin(), reached.end());
   }
 
   std::vector<ProvenanceNode> candidates;
@@ -743,6 +782,10 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
       continue;
     }
     if (protected_nodes.find(node.id) != protected_nodes.end()) {
+      continue;
+    }
+    if (!node.route_generation.valid()) {
+      // A summary preserves the route generation of its record; a declaration may have none.
       continue;
     }
     candidates.push_back(node);
@@ -758,6 +801,24 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
   std::uint32_t budget = options.max_compactions == 0 ? impl_->limits.max_batch_size
                                                       : options.max_compactions;
   CompactResult result;
+  if (!candidates.empty()) {
+    // Both generations are secured before the first record changes.
+    if (!lineage->state.lineage_generation.try_next().has_value()) {
+      return Result<CompactResult>::failure(Outcome::ResourceLimit, "lineage generation exhausted");
+    }
+    std::unique_lock<std::shared_mutex> index_lock(impl_->index_mutex);
+    if (authority.expected_provenance_generation.has_value() &&
+        *authority.expected_provenance_generation != impl_->watermarks.store_generation) {
+      return Result<CompactResult>::failure(Outcome::StaleStoreGeneration,
+                                            "expected store generation is no longer current");
+    }
+    bool advanced = true;
+    static_cast<void>(impl_->next_store_generation(advanced));
+    if (!advanced) {
+      return Result<CompactResult>::failure(Outcome::ResourceLimit, "store generation exhausted");
+    }
+    static_cast<void>(bump_generation(lineage->state.lineage_generation));
+  }
   for (const ProvenanceNode& candidate : candidates) {
     if (budget == 0) {
       break;
@@ -768,10 +829,9 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
     tombstone.reason = ReasonCode::HistoryCompaction;
     tombstone.source = SourceClass::Administrative;
     tombstone.authority = authority;
-    tombstone.lifecycle = NodeLifecycle::Historical;
+    // The lifecycle stays: summarising an invalid record does not make it valid again.
     tombstone.currentness = Currentness::HistoricalOnly;
     tombstone.revalidation_required = false;
-    tombstone.corrected_by.reset();
     tombstone.corrects.reset();
     tombstone.root_reason.reset();
     tombstone.evidence = EvidenceVector{};
@@ -781,6 +841,9 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
     if (!compacted.is_ok()) {
       return Result<CompactResult>(compacted.outcome(), std::nullopt, compacted.detail());
     }
+    // The summary carries neither the bindings nor the publisher of the record any more.
+    impl_->unindex_bindings(candidate);
+    impl_->index_node(tombstone, id);
     result.tombstones.push_back(candidate.id);
     result.compacted += 1;
   }
@@ -792,19 +855,6 @@ Result<CompactResult> ProvenanceStore::compact(RouteLineageId id, const Authorit
   for (const ProvenanceNode& node : lineage->graph.nodes_in_order()) {
     if (node_is_history_record(node)) {
       lineage->state.history_node_count += 1;
-    }
-  }
-  if (result.compacted > 0) {
-    if (!bump_generation(lineage->state.lineage_generation)) {
-      return Result<CompactResult>::failure(Outcome::ResourceLimit, "lineage generation exhausted");
-    }
-    bool advanced = true;
-    {
-      std::unique_lock<std::shared_mutex> index_lock(impl_->index_mutex);
-      static_cast<void>(impl_->next_store_generation(advanced));
-    }
-    if (!advanced) {
-      return Result<CompactResult>::failure(Outcome::ResourceLimit, "store generation exhausted");
     }
   }
   result.lineage_generation = lineage->state.lineage_generation;

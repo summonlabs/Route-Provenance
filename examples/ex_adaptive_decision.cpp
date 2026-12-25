@@ -70,8 +70,6 @@ struct Example {
   }
 };
 
-void step(const std::string& text) { std::cout << "  " << text << "\n"; }
-
 [[nodiscard]] int report(const std::string& label, Outcome outcome) {
   std::cout << label << "=" << to_string(outcome) << "\n";
   return outcome_is_rejection(outcome) ? 1 : 0;

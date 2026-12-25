@@ -1,8 +1,20 @@
 // Route Provenance - persistence encoding, decoding and atomic replacement.
 #include <cstdio>
 #if defined(_WIN32)
-#include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <io.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -11,6 +23,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "codec.hpp"
@@ -38,36 +51,126 @@ using codec::Writer;
 
 namespace {
 
-
 constexpr char kMagic[8] = {'R', 'P', 'S', 'T', 'O', 'R', 'E', '1'};
 constexpr std::uint32_t kHeaderSize = 128;
 constexpr std::size_t kTrailerSize = Digest::kSize;
-constexpr std::uint32_t kBindingPresencePath = 1U << 0U;
-constexpr std::uint32_t kBindingPresencePlanner = 1U << 1U;
-constexpr std::uint32_t kBindingPresenceEcmp = 1U << 2U;
-constexpr std::uint32_t kBindingPresenceWeighted = 1U << 3U;
-constexpr std::uint32_t kBindingPresenceAdaptation = 1U << 4U;
-constexpr std::uint32_t kBindingPresenceConvergence = 1U << 5U;
-constexpr std::uint32_t kBindingPresencePolicy = 1U << 6U;
-constexpr std::uint32_t kBindingPresenceAll = kBindingPresencePath | kBindingPresencePlanner |
-                                             kBindingPresenceEcmp | kBindingPresenceWeighted |
-                                             kBindingPresenceAdaptation |
-                                             kBindingPresenceConvergence | kBindingPresencePolicy;
+/// Header flag: a list of fenced boots follows the lineages. Images without fences do not
+/// carry it, so their encoding is the one earlier builds wrote.
+constexpr std::uint32_t kFlagFences = 1U << 0U;
+constexpr std::size_t kFenceBytes = 24;
 
 [[nodiscard]] std::string sidecar_path(const std::string& path) {
   return path + ".tmp";
 }
 
-/// Builds a filesystem path from a UTF-8 string without relying on the deprecated u8path
-/// overloads or on the process ANSI code page.
-[[nodiscard]] std::filesystem::path to_path(const std::string& utf8) {
+/// Builds a filesystem path from a UTF-8 string. A name that is not valid UTF-8 comes from the
+/// command line of a process with an ANSI code page and is taken in that encoding.
+[[nodiscard]] std::filesystem::path to_path(const std::string& name) {
 #if defined(_WIN32)
-  const std::u8string wide(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size());
-  return std::filesystem::path(wide);
+  try {
+    const std::u8string wide(reinterpret_cast<const char8_t*>(name.data()), name.size());
+    return std::filesystem::path(wide);
+  } catch (const std::system_error&) {
+    try {
+      return std::filesystem::path(name);
+    } catch (const std::system_error&) {
+      return std::filesystem::path{};
+    }
+  }
 #else
-  return std::filesystem::path(utf8);
+  return std::filesystem::path(name);
 #endif
 }
+
+/// Opens a store file for reading. On Windows a file that is being replaced or scanned cannot
+/// be opened for a moment, so the attempt is repeated for a bounded time (about 2 s).
+[[nodiscard]] std::FILE* open_for_reading(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  for (int attempt = 0;; ++attempt) {
+    std::FILE* file = nullptr;
+    const errno_t code = _wfopen_s(&file, path.c_str(), L"rb");
+    if (code == 0) {
+      return file;
+    }
+    if (code != EACCES || attempt >= 100) {
+      return nullptr;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+#else
+  return std::fopen(path.c_str(), "rb");
+#endif
+}
+
+/// Size of an open file, or -1. Leaves the position at the start.
+[[nodiscard]] std::int64_t open_file_size(std::FILE* file) {
+#if defined(_WIN32)
+  const bool at_end = _fseeki64(file, 0, SEEK_END) == 0;
+  const std::int64_t size = at_end ? static_cast<std::int64_t>(_ftelli64(file)) : -1;
+#else
+  const bool at_end = fseeko(file, 0, SEEK_END) == 0;
+  const std::int64_t size = at_end ? static_cast<std::int64_t>(ftello(file)) : -1;
+#endif
+  std::rewind(file);
+  return size;
+}
+
+#if !defined(_WIN32)
+/// Makes a rename durable: the directory entry reaches the device only with its directory.
+[[nodiscard]] Status sync_directory(const std::filesystem::path& destination) {
+  std::filesystem::path directory = destination.parent_path();
+  if (directory.empty()) {
+    directory = ".";
+  }
+  const int handle = ::open(directory.c_str(), O_RDONLY);
+  if (handle < 0) {
+    return Status::failure(Outcome::IoFailure, "cannot open the store directory to flush it");
+  }
+  const bool flushed = ::fsync(handle) == 0 || errno == EINVAL;
+  static_cast<void>(::close(handle));
+  if (!flushed) {
+    return Status::failure(Outcome::IoFailure, "cannot flush the store directory");
+  }
+  return Status::ok();
+}
+#endif
+
+/// An intact store that exceeds the configured bounds is not a corrupt one.
+[[nodiscard]] Outcome rejection_of(const Status& status) noexcept {
+  return status.outcome() == Outcome::ResourceLimit ? Outcome::ResourceLimit : Outcome::StoreCorrupt;
+}
+
+/// Bounds for rebuilding a stored graph. The records arrive in identity order, not in the order
+/// of publication, so the traversal budget of the cycle check has to cover a whole lineage.
+[[nodiscard]] Limits rebuild_limits(const Limits& limits) noexcept {
+  Limits out = limits;
+  out.max_visited_nodes = std::max(limits.max_visited_nodes, limits.max_nodes_per_lineage);
+  return out;
+}
+
+// Encoded sizes; they mirror write_node, write_edge and write_attempt.
+constexpr std::size_t kAuthorityBytes = 58;
+[[nodiscard]] std::size_t evidence_bytes(const EvidenceVector& evidence) noexcept {
+  return 2 + 10 * evidence.size();
+}
+[[nodiscard]] std::size_t node_bytes(const ProvenanceNode& node) noexcept {
+  const Bindings& bindings = node.bindings;
+  return 129 + evidence_bytes(node.evidence) + kAuthorityBytes + 4 +
+         (bindings.path.has_value() ? 48U : 0U) + (bindings.planner.has_value() ? 60U : 0U) +
+         (bindings.ecmp.has_value() ? 24U : 0U) + (bindings.weighted.has_value() ? 24U : 0U) +
+         (bindings.adaptation.has_value() ? 64U : 0U) + (bindings.convergence.has_value() ? 56U : 0U) +
+         (bindings.policy.has_value() ? 8U : 0U);
+}
+[[nodiscard]] std::size_t edge_bytes(const ProvenanceEdge& edge) noexcept {
+  return 64 + evidence_bytes(edge.evidence) + kAuthorityBytes;
+}
+[[nodiscard]] std::size_t attempt_bytes(std::size_t edges) noexcept { return 68 + 8 * edges; }
+[[nodiscard]] std::size_t lineage_header_bytes(const LineageState& state) noexcept {
+  return 80 + state.key.semantic_key.size();
+}
+// Upper bounds: a record with every binding and all twelve evidence fields.
+constexpr std::size_t kLargestNodeBytes = 129 + 122 + kAuthorityBytes + 288;
+constexpr std::size_t kLargestEdgeBytes = 64 + 122 + kAuthorityBytes;
 
 }  // namespace
 
@@ -130,6 +233,15 @@ Status encode_store_image(const StoreImage& image, ByteVector& out, const Limits
     }
   }
 
+  if (!image.fences.empty()) {
+    body.u32(static_cast<std::uint32_t>(image.fences.size()));
+    for (const StoredFence& fence : image.fences) {
+      body.u64(fence.publisher.value());
+      body.u64(fence.boot.value());
+      body.u64(fence.epoch.value());
+    }
+  }
+
   if (body.size() > limits.max_store_bytes) {
     return Status::failure(Outcome::ResourceLimit, "image exceeds max_store_bytes");
   }
@@ -142,7 +254,7 @@ Status encode_store_image(const StoreImage& image, ByteVector& out, const Limits
   writer.u32(kHeaderSize);
   writer.u32(kGraphEncodingVersion);
   writer.u32(kDigestEncodingVersion);
-  writer.u32(0);
+  writer.u32(image.fences.empty() ? 0U : kFlagFences);
   writer.u32(0);
   writer.u64(image.watermarks.store_generation.value());
   writer.u64(image.watermarks.epoch.value());
@@ -191,7 +303,7 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
   const std::uint32_t graph_version = header.u32();
   const std::uint32_t digest_version = header.u32();
   const std::uint32_t flags = header.u32();
-  static_cast<void>(header.u32());
+  std::uint32_t reserved = header.u32();
   const std::uint64_t store_generation = header.u64();
   const std::uint64_t epoch = header.u64();
   const std::uint64_t path_generation = header.u64();
@@ -201,8 +313,11 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
   const std::uint32_t lineage_count = header.u32();
   const std::uint32_t node_count = header.u32();
   const std::uint32_t edge_count = header.u32();
-  static_cast<void>(header.u32());
+  reserved |= header.u32();
   const std::uint64_t body_bytes = header.u64();
+  while (!header.at_end()) {
+    reserved |= header.u8();
+  }
   if (header.failed() || header_size != kHeaderSize) {
     return Result<StoreImage>::failure(Outcome::StoreCorrupt, "malformed store header");
   }
@@ -211,7 +326,7 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
     return Result<StoreImage>::failure(Outcome::UnsupportedVersion,
                                        "unsupported store format or encoding version");
   }
-  if (flags != 0) {
+  if ((flags & ~kFlagFences) != 0 || reserved != 0) {
     return Result<StoreImage>::failure(Outcome::StoreCorrupt, "unsupported store flags");
   }
   const std::uint64_t expected_size =
@@ -226,10 +341,10 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
     }
   }
   if (lineage_count > limits.max_lineages) {
-    return Result<StoreImage>::failure(Outcome::StoreCorrupt, "lineage count exceeds the configured bound");
+    return Result<StoreImage>::failure(Outcome::ResourceLimit, "lineage count exceeds the configured bound");
   }
   if (node_count > limits.max_persistence_nodes || edge_count > limits.max_persistence_edges) {
-    return Result<StoreImage>::failure(Outcome::StoreCorrupt, "record counts exceed the configured bounds");
+    return Result<StoreImage>::failure(Outcome::ResourceLimit, "record counts exceed the configured bounds");
   }
 
   StoreImage image;
@@ -246,14 +361,15 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
   std::set<ProvenanceNodeId> global_nodes;
   std::set<ProvenanceEdgeId> global_edges;
   std::set<DerivationId> global_derivations;
+  std::set<RouteLineageId> global_lineages;
   for (std::uint32_t i = 0; i < lineage_count; ++i) {
     const std::size_t lineage_start = reader.cursor();
     StoredLineage lineage;
     lineage.state.id = RouteLineageId::from_value(reader.u64());
     lineage.state.key.route = RouteId::from_value(reader.u64());
-    lineage.state.key.semantic_key = reader.text(limits.max_semantic_key_bytes);
+    lineage.state.key.semantic_key = reader.text(0xFFFF'FFFFU);
     const auto lifecycle_raw = reader.u16();
-    static_cast<void>(reader.u16());
+    std::uint32_t lineage_reserved = reader.u16();
     lineage.state.current_route_generation = RouteGeneration::from_value(reader.u64());
     lineage.state.current_node = ProvenanceNodeId::from_value(reader.u64());
     lineage.state.lineage_generation = LineageGeneration::from_value(reader.u64());
@@ -262,7 +378,7 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
     const std::uint32_t nodes = reader.u32();
     const std::uint32_t edges = reader.u32();
     const std::uint32_t attempts = reader.u32();
-    static_cast<void>(reader.u32());
+    lineage_reserved |= reader.u32();
     if (reader.failed()) {
       return Result<StoreImage>::failure(Outcome::StoreCorrupt, "truncated lineage header");
     }
@@ -270,9 +386,15 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
     if (!is_known(lineage.state.lifecycle)) {
       return Result<StoreImage>::failure(Outcome::StoreCorrupt, "malformed lineage lifecycle");
     }
-    if (!lineage.state.id.valid() || !lineage.state.key.route.valid() ||
-        lineage.state.key.semantic_key.empty()) {
+    const Status key = check_lineage_key(lineage.state.key, limits);
+    if (!key.is_ok()) {
+      return Result<StoreImage>::failure(rejection_of(key), key.detail());
+    }
+    if (lineage_reserved != 0 || lineage.state.id != derive_lineage_id(lineage.state.key)) {
       return Result<StoreImage>::failure(Outcome::StoreCorrupt, "invalid lineage identity");
+    }
+    if (!global_lineages.insert(lineage.state.id).second) {
+      return Result<StoreImage>::failure(Outcome::StoreCorrupt, "duplicate lineage identity");
     }
     if (nodes > limits.max_nodes_per_lineage || edges > limits.max_edges_per_lineage ||
         attempts > limits.max_attempts_per_lineage) {
@@ -308,6 +430,15 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
         return Result<StoreImage>::failure(Outcome::StoreCorrupt,
                                            "record identity does not match its content");
       }
+      if (node.kind == NodeKind::CompactedSummary &&
+          node.id != derive_strong_id<ProvenanceNodeId>(node.compacted_digest.value_or(Digest{}))) {
+        return Result<StoreImage>::failure(Outcome::StoreCorrupt,
+                                           "compaction summary does not match the record it replaced");
+      }
+      if (node.kind == NodeKind::RouteGeneration && node.route != lineage.state.key.route) {
+        return Result<StoreImage>::failure(Outcome::StoreCorrupt,
+                                           "route state record belongs to a different route");
+      }
       lineage.nodes.push_back(node);
     }
     lineage.edges.reserve(edges);
@@ -335,6 +466,7 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
       }
       lineage.edges.push_back(edge);
     }
+    std::set<std::pair<PublisherId, MutationAttemptId>> known_attempts;
     lineage.attempts.reserve(attempts);
     for (std::uint32_t a = 0; a < attempts; ++a) {
       StoredAttempt attempt;
@@ -343,6 +475,9 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
       }
       if (!attempt.publisher.valid() || !attempt.attempt.valid() || !attempt.node.valid()) {
         return Result<StoreImage>::failure(Outcome::StoreCorrupt, "invalid attempt identity");
+      }
+      if (!known_attempts.emplace(attempt.publisher, attempt.attempt).second) {
+        return Result<StoreImage>::failure(Outcome::StoreCorrupt, "duplicate attempt identity");
       }
       lineage.attempts.push_back(attempt);
     }
@@ -354,6 +489,26 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
     observed_nodes += lineage.nodes.size();
     observed_edges += lineage.edges.size();
     image.lineages.push_back(std::move(lineage));
+  }
+  if ((flags & kFlagFences) != 0) {
+    const std::uint32_t fences = reader.u32();
+    if (reader.failed() || fences == 0 || fences > reader.remaining() / kFenceBytes) {
+      return Result<StoreImage>::failure(Outcome::StoreCorrupt, "malformed fence list");
+    }
+    image.fences.reserve(fences);
+    for (std::uint32_t f = 0; f < fences; ++f) {
+      StoredFence fence;
+      fence.publisher = PublisherId::from_value(reader.u64());
+      fence.boot = WorkerBootId::from_value(reader.u64());
+      fence.epoch = CoordinatorEpoch::from_value(reader.u64());
+      const bool ascending =
+          image.fences.empty() || image.fences.back().publisher < fence.publisher ||
+          (image.fences.back().publisher == fence.publisher && image.fences.back().boot < fence.boot);
+      if (!fence.publisher.valid() || !fence.boot.valid() || !fence.epoch.valid() || !ascending) {
+        return Result<StoreImage>::failure(Outcome::StoreCorrupt, "malformed fence list");
+      }
+      image.fences.push_back(fence);
+    }
   }
   if (reader.failed()) {
     return Result<StoreImage>::failure(Outcome::StoreCorrupt, "truncated store body");
@@ -367,18 +522,40 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
 
   // Structural validation: every edge references an existing record of its own lineage and the
   // graph is acyclic. This is an independent check, not a reuse of the writer's assumptions.
+  const Limits structural = rebuild_limits(limits);
   for (const StoredLineage& lineage : image.lineages) {
     ProvenanceGraph graph;
     for (const ProvenanceNode& node : lineage.nodes) {
-      const Status added = graph.add_node(node, limits);
+      const Status added = graph.add_node(node, structural);
       if (!added.is_ok()) {
-        return Result<StoreImage>::failure(Outcome::StoreCorrupt, added.detail());
+        return Result<StoreImage>::failure(rejection_of(added), added.detail());
       }
     }
     for (const ProvenanceEdge& edge : lineage.edges) {
-      const Status added = graph.add_edge(edge, limits);
+      const Status added = graph.add_edge(edge, structural);
       if (!added.is_ok()) {
-        return Result<StoreImage>::failure(Outcome::StoreCorrupt, added.detail());
+        return Result<StoreImage>::failure(rejection_of(added), added.detail());
+      }
+    }
+    // The lineage state, the correction markers and the attempt ledger name records as well.
+    const LineageState& state = lineage.state;
+    const ProvenanceNode* current = graph.find_node(state.current_node);
+    if (state.current_node.valid() != state.current_route_generation.valid() ||
+        (state.current_node.valid() &&
+         (current == nullptr || current->kind != NodeKind::RouteGeneration ||
+          current->route_generation != state.current_route_generation))) {
+      return Result<StoreImage>::failure(Outcome::StoreCorrupt,
+                                         "lineage current record is missing or of another generation");
+    }
+    for (const ProvenanceNode& node : lineage.nodes) {
+      if ((node.corrects.has_value() && graph.find_node(*node.corrects) == nullptr) ||
+          (node.corrected_by.has_value() && graph.find_node(*node.corrected_by) == nullptr)) {
+        return Result<StoreImage>::failure(Outcome::StoreCorrupt, "correction names a missing record");
+      }
+    }
+    for (const StoredAttempt& attempt : lineage.attempts) {
+      if (graph.find_node(attempt.node) == nullptr) {
+        return Result<StoreImage>::failure(Outcome::StoreCorrupt, "attempt names a missing record");
       }
     }
     const Status structure = graph.validate_structure();
@@ -390,29 +567,26 @@ Result<StoreImage> decode_store_image(ByteSpan bytes, const Limits& limits) {
 }
 
 Result<StoreImage> read_store_image(const std::string& path, const Limits& limits) {
+  const std::filesystem::path native = to_path(path);
   std::error_code error;
-  const std::uintmax_t size = std::filesystem::file_size(to_path(path), error);
-  if (error) {
+  if (!std::filesystem::is_regular_file(native, error)) {
     return Result<StoreImage>::failure(Outcome::IoFailure, "cannot determine store file size");
   }
-  if (size > limits.max_store_bytes) {
-    return Result<StoreImage>::failure(Outcome::ResourceLimit, "store file exceeds max_store_bytes");
-  }
-  std::FILE* file = nullptr;
-  const std::filesystem::path native = to_path(path);
-#if defined(_WIN32)
-  if (_wfopen_s(&file, native.wstring().c_str(), L"rb") != 0) {
-    file = nullptr;
-  }
-#else
-  file = std::fopen(native.string().c_str(), "rb");
-#endif
+  std::FILE* file = open_for_reading(native);
   if (file == nullptr) {
     return Result<StoreImage>::failure(Outcome::IoFailure, "cannot open store file for reading");
   }
+  // The size is taken from the open file: the name may be given to a newer image at any moment.
+  const std::int64_t size = open_file_size(file);
+  if (size < 0 || static_cast<std::uint64_t>(size) > limits.max_store_bytes) {
+    static_cast<void>(std::fclose(file));
+    return size < 0 ? Result<StoreImage>::failure(Outcome::IoFailure, "cannot determine store file size")
+                    : Result<StoreImage>::failure(Outcome::ResourceLimit,
+                                                  "store file exceeds max_store_bytes");
+  }
   ByteVector bytes(static_cast<std::size_t>(size));
   const std::size_t read = bytes.empty() ? 0 : std::fread(bytes.data(), 1, bytes.size(), file);
-  std::fclose(file);
+  static_cast<void>(std::fclose(file));
   if (read != bytes.size()) {
     return Result<StoreImage>::failure(Outcome::IoFailure, "short read of store file");
   }
@@ -452,41 +626,48 @@ Status write_store_image_atomic(const StoreImage& image, const std::string& path
     return Status::failure(Outcome::IoFailure, "cannot flush the temporary store file");
   }
 #if defined(_WIN32)
-  if (_commit(_fileno(file)) != 0) {
+  const bool synced = _commit(_fileno(file)) == 0;
+#else
+  const bool synced = ::fsync(::fileno(file)) == 0;
+#endif
+  if (!synced) {
     std::fclose(file);
     std::error_code ignored;
     static_cast<void>(std::filesystem::remove(temporary_path, ignored));
     return Status::failure(Outcome::IoFailure, "cannot flush the temporary store file to disk");
   }
-#endif
   if (std::fclose(file) != 0) {
     std::error_code ignored;
     static_cast<void>(std::filesystem::remove(temporary_path, ignored));
     return Status::failure(Outcome::IoFailure, "cannot close the temporary store file");
   }
-  std::error_code error;
   const std::filesystem::path destination = to_path(path);
+#if defined(_WIN32)
   // While a reader has the store open (an inspection, an antivirus or indexing
   // scan) the replacing rename fails on Windows until the reader closes the
   // file, so it is retried for a bounded time (about 2 s) instead of losing the
-  // write.
+  // write. The system error is read directly: std::filesystem::rename reports a
+  // generic one with some runtime libraries.
   for (int attempt = 0;; ++attempt) {
-    std::filesystem::rename(temporary_path, destination, error);
-    if (!error) {
+    if (MoveFileExW(temporary_path.c_str(), destination.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
       return Status::ok();
     }
-#if defined(_WIN32)
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
-    const bool transient = error.category() == std::system_category() &&
-                           (error.value() == 5 || error.value() == 32 || error.value() == 33);
-#else
-    const bool transient = false;
-#endif
+    const DWORD code = GetLastError();
+    const bool transient = code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION ||
+                           code == ERROR_LOCK_VIOLATION;
     if (!transient || attempt >= 100) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
+#else
+  std::error_code error;
+  std::filesystem::rename(temporary_path, destination, error);
+  if (!error) {
+    return sync_directory(destination);
+  }
+#endif
   std::error_code ignored;
   static_cast<void>(std::filesystem::remove(temporary_path, ignored));
   return Status::failure(Outcome::IoFailure, "cannot replace the store file atomically");
@@ -495,6 +676,89 @@ Status write_store_image_atomic(const StoreImage& image, const std::string& path
 // ---------------------------------------------------------------------------
 // Store-level persistence
 // ---------------------------------------------------------------------------
+
+namespace {
+
+/// True when a compacted record was an administrative action: it acted on another record.
+[[nodiscard]] bool summarises_action(const ProvenanceGraph& graph, ProvenanceNodeId id) {
+  for (const ProvenanceEdge& edge : graph.outgoing_edges(id)) {
+    if (edge.type == EdgeType::Withdraws || edge.type == EdgeType::Revalidates ||
+        edge.type == EdgeType::Invalidates) {
+      return true;
+    }
+  }
+  for (const ProvenanceEdge& edge : graph.incoming_edges(id)) {
+    if (edge.type == EdgeType::RevokedBy || edge.type == EdgeType::RetiredBy) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+Status ProvenanceStore::Impl::reserve_stored_record(const Lineage& lineage,
+                                                    const NormalizedPublication& request,
+                                                    const ProvenanceNode& node,
+                                                    const std::vector<ProvenanceEdge>& edges) {
+  const bool link = request.kind == PublishKind::Link;
+  if (!link) {
+    const Status consistency = validate_node_consistency(node);
+    if (!consistency.is_ok()) {
+      return consistency;
+    }
+  }
+  std::size_t added_edges = edges.size();
+  std::size_t added = link ? 0 : node_bytes(node);
+  for (const ProvenanceEdge& edge : edges) {
+    added += edge_bytes(edge);
+  }
+  if (request.kind == PublishKind::Correction) {
+    // The replacement re-binds the causal predecessors of the corrected record.
+    for (const ProvenanceEdge& edge : lineage.graph.outgoing_edges(request.target)) {
+      if (edge_type_is_successor_relation(edge.type)) {
+        added += edge_bytes(edge);
+        added_edges += 1;
+      }
+    }
+  }
+  added += attempt_bytes(added_edges);
+  std::size_t attempts = 0;
+  for (const auto& entry : lineage.attempts) {
+    attempts += attempt_bytes(entry.second.edges.size());
+  }
+  const std::size_t fixed = lineage_header_bytes(lineage.state) + attempts + added;
+  std::size_t record = fixed + lineage.graph.node_count() * kLargestNodeBytes +
+                       lineage.graph.edge_count() * kLargestEdgeBytes;
+  if (record > limits.max_persistence_record_bytes) {
+    // Only a lineage near the bound is measured exactly.
+    record = fixed;
+    for (const ProvenanceNode& existing : lineage.graph.nodes_in_order()) {
+      record += node_bytes(existing);
+    }
+    for (const ProvenanceEdge& existing : lineage.graph.edges_in_order()) {
+      record += edge_bytes(existing);
+    }
+  }
+  if (record > limits.max_persistence_record_bytes) {
+    return Status::failure(
+        Outcome::ResourceLimit,
+        "lineage record would exceed max_persistence_record_bytes and could not be saved: compact it");
+  }
+  std::unique_lock<std::shared_mutex> lock(index_mutex);
+  const bool fresh = !link && node_owner.find(node.id) == node_owner.end();
+  if (fresh && node_owner.size() >= limits.max_persistence_nodes) {
+    return Status::failure(Outcome::ResourceLimit, "max_persistence_nodes reached");
+  }
+  if (stored_edges + added_edges > limits.max_persistence_edges) {
+    return Status::failure(Outcome::ResourceLimit, "max_persistence_edges reached");
+  }
+  if (fresh) {
+    node_owner.emplace(node.id, lineage.state.id);
+  }
+  stored_edges += added_edges;
+  return Status::ok();
+}
 
 Result<StoreImage> ProvenanceStore::export_image() const {
   StoreImage image;
@@ -532,6 +796,16 @@ Result<StoreImage> ProvenanceStore::export_image() const {
       image.lineages.push_back(std::move(stored));
     }
   }
+  {
+    // A fence is permanent, so it is stored; live sessions are not.
+    std::lock_guard<std::mutex> lock(impl_->publisher_mutex);
+    for (const auto& entry : impl_->publishers) {
+      if (!entry.second.live) {
+        image.fences.push_back(
+            StoredFence{entry.first.publisher, entry.first.boot, entry.second.identity.epoch});
+      }
+    }
+  }
   return Result<StoreImage>::ok(std::move(image));
 }
 
@@ -556,6 +830,8 @@ Status ProvenanceStore::load(const std::string& path) {
     return Status::failure(decoded.outcome(), decoded.detail());
   }
   StoreImage& image = decoded.value();
+  const Limits structural = rebuild_limits(impl_->limits);
+  std::uint64_t stored_edges = 0;
 
   std::map<RouteLineageId, std::shared_ptr<Lineage>> lineages;
   std::map<RouteId, RouteLineageId> route_index;
@@ -565,14 +841,14 @@ Status ProvenanceStore::load(const std::string& path) {
     lineage->state.history_node_count = 0;
     lineage->state.compacted_node_count = 0;
     for (const ProvenanceNode& node : stored.nodes) {
-      const Status added = lineage->graph.add_node(node, impl_->limits);
+      const Status added = lineage->graph.add_node(node, structural);
       if (!added.is_ok()) {
         return Status::failure(Outcome::StoreCorrupt,
                                std::string("stored record rejected: ") + added.detail());
       }
     }
     for (const ProvenanceEdge& edge : stored.edges) {
-      const Status added = lineage->graph.add_edge(edge, impl_->limits);
+      const Status added = lineage->graph.add_edge(edge, structural);
       if (!added.is_ok()) {
         return Status::failure(Outcome::StoreCorrupt,
                                std::string("stored derivation rejected: ") + added.detail());
@@ -594,12 +870,17 @@ Status ProvenanceStore::load(const std::string& path) {
       lineage->attempts.emplace(AttemptKey{attempt.publisher, attempt.attempt}, std::move(record));
     }
     // Conservative recovery: a record that was current only because a live session vouched for
-    // it is not current after a restart. Its history is untouched.
+    // it is not current after a restart, and neither is one whose session had already ended.
+    // Both ask for revalidation. Their history is untouched.
     const std::vector<ProvenanceNode> nodes = lineage->graph.nodes_in_order();
     for (const ProvenanceNode& node : nodes) {
-      if (node.currentness == Currentness::Current && node.lifecycle == NodeLifecycle::Current) {
+      const bool session_bound = node.currentness == Currentness::Current ||
+                                 node.currentness == Currentness::FencedPublisher;
+      const bool declared = node.lifecycle == NodeLifecycle::Declared;
+      if (session_bound && (declared || node.lifecycle == NodeLifecycle::Current)) {
         const Status demoted = lineage->graph.update_node_state(
-            node.id, NodeLifecycle::RevalidationRequired, Currentness::RevalidationRequired, true);
+            node.id, declared ? NodeLifecycle::Declared : NodeLifecycle::RevalidationRequired,
+            Currentness::RevalidationRequired, true);
         if (!demoted.is_ok()) {
           return Status::failure(Outcome::StoreCorrupt,
                                  std::string("recovery could not demote a record: ") + demoted.detail());
@@ -623,10 +904,9 @@ Status ProvenanceStore::load(const std::string& path) {
     if (lineages.find(stored.state.id) != lineages.end()) {
       return Status::failure(Outcome::StoreCorrupt, "duplicate lineage identity");
     }
-    if (route_index.find(stored.state.key.route) != route_index.end()) {
-      return Status::failure(Outcome::StoreCorrupt, "duplicate route identity");
-    }
-    route_index.emplace(stored.state.key.route, stored.state.id);
+    // A lineage is identified by its route and its semantic key, so one route may have several.
+    route_index.try_emplace(stored.state.key.route, stored.state.id);
+    stored_edges += lineage->state.edge_count;
     lineages.emplace(stored.state.id, std::move(lineage));
   }
 
@@ -644,11 +924,20 @@ Status ProvenanceStore::load(const std::string& path) {
     impl_->boot_index.clear();
     impl_->publisher_index.clear();
     impl_->watermarks = image.watermarks;
+    impl_->stored_edges = stored_edges;
+    // The recovered epoch has to be re-established by a greater one, also after a second load.
+    impl_->epoch_bootstrapped = false;
     for (const auto& entry : impl_->lineages) {
       for (const ProvenanceNode& node : entry.second->graph.nodes_in_order()) {
         impl_->node_owner[node.id] = entry.first;
         if (node.kind == NodeKind::RouteGeneration) {
-          impl_->route_generation_index[node.route][node.route_generation] = node.id;
+          // A corrected record stays visible, but its replacement speaks for the generation.
+          auto& generations = impl_->route_generation_index[node.route];
+          if (node.corrected_by.has_value()) {
+            generations.try_emplace(node.route_generation, node.id);
+          } else {
+            generations[node.route_generation] = node.id;
+          }
         }
         if (node.bindings.path.has_value()) {
           impl_->path_index[node.bindings.path->path].insert(node.id);
@@ -667,12 +956,26 @@ Status ProvenanceStore::load(const std::string& path) {
         impl_->boot_index[node.authority.publisher.boot].insert(node.id);
         impl_->publisher_index[node.authority.publisher.publisher].insert(node.id);
       }
+      // A compacted route state still answers for its generation. Summaries of administrative
+      // actions name the generation of their target and must not take its place.
+      for (const ProvenanceNode& node : entry.second->graph.nodes_in_order()) {
+        if (node.kind == NodeKind::CompactedSummary && node.route == entry.second->state.key.route &&
+            !summarises_action(entry.second->graph, node.id)) {
+          impl_->route_generation_index[node.route].try_emplace(node.route_generation, node.id);
+        }
+      }
     }
   }
   {
-    // Live session authority is never restored by a load.
+    // Live session authority is never restored by a load; a fence is permanent.
     std::lock_guard<std::mutex> lock(impl_->publisher_mutex);
     impl_->publishers.clear();
+    for (const StoredFence& fence : image.fences) {
+      PublisherRecord record;
+      record.identity = PublisherIdentity{fence.publisher, fence.boot, fence.epoch};
+      record.fenced = true;
+      impl_->publishers.emplace(PublisherKey{fence.publisher, fence.boot}, record);
+    }
   }
   impl_->recovered = true;
 

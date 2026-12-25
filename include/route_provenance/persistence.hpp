@@ -41,12 +41,22 @@ struct StoredLineage {
   std::vector<StoredAttempt> attempts;
 };
 
+/// A worker boot that has been fenced. Fencing is permanent, so it outlives the process that
+/// recorded it; it carries no live authority.
+struct StoredFence {
+  PublisherId publisher;
+  WorkerBootId boot;
+  CoordinatorEpoch epoch;
+};
+
 /// Structured image of a persisted store. Encode and decode are symmetric and both perform
 /// full structural validation, so an image can be constructed, inspected or attacked without
 /// depending on store internals.
 struct StoreImage {
   DependencyWatermarks watermarks;
   std::vector<StoredLineage> lineages;
+  /// Fenced boots in ascending (publisher, boot) order.
+  std::vector<StoredFence> fences;
 
   [[nodiscard]] std::uint64_t node_count() const noexcept;
   [[nodiscard]] std::uint64_t edge_count() const noexcept;

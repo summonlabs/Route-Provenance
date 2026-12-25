@@ -1,7 +1,10 @@
 // Route Provenance - framed wire protocol implementation.
 #include <algorithm>
+#include <initializer_list>
+#include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "codec.hpp"
@@ -22,13 +25,44 @@ constexpr std::uint16_t kAuthorityBase = 8;
 constexpr std::uint16_t kEvidenceField = 16;
 constexpr std::uint16_t kBindingsBase = 20;
 constexpr std::uint16_t kEdgesBase = 100;
+/// Each derivation edge takes five field identifiers after the count.
+constexpr std::uint32_t kFieldsPerEdge = 5;
+constexpr std::uint32_t kMaxEncodableEdges = (0xFFFFU - kEdgesBase) / kFieldsPerEdge;
 
 constexpr std::uint8_t kMagicFirst = 0x52U;  // 'R'
 constexpr std::uint8_t kMagicSecond = 0x50U;  // 'P'
-constexpr std::size_t kFramePrefixBytes = 16;
+
+/// Encoded sizes of the typed fields.
+constexpr std::size_t kU8 = 1;
+constexpr std::size_t kU16 = 2;
+constexpr std::size_t kU32 = 4;
+constexpr std::size_t kU64 = 8;
+constexpr std::size_t kDigest = Digest::kSize;
+
+struct FieldSize {
+  std::uint16_t field = 0;
+  std::size_t size = 0;
+};
+
+/// A field that is present must have the length of its type; it is never read as absent or zero.
+[[nodiscard]] Status check_sizes(const FieldBag& bag, std::initializer_list<FieldSize> sizes) {
+  for (const FieldSize& entry : sizes) {
+    const std::optional<ByteVector> value = bag.bytes(entry.field);
+    if (value.has_value() && value->size() != entry.size) {
+      return Status::failure(Outcome::ProtocolFailure, "payload field has an unexpected length");
+    }
+  }
+  return Status::ok();
+}
+
+/// A flag is encoded as zero or one.
+[[nodiscard]] bool flag_is_malformed(const FieldBag& bag, std::uint16_t field) noexcept {
+  return bag.has(field) && !bag.boolean(field).has_value();
+}
 
 [[nodiscard]] Status check_fields(const FieldBag& bag, const std::set<std::uint16_t>& allowed,
-                                  const std::set<std::uint16_t>& required) {
+                                  const std::set<std::uint16_t>& required,
+                                  std::initializer_list<FieldSize> sizes = {}) {
   for (const std::uint16_t field : bag.field_ids()) {
     if (allowed.find(field) == allowed.end()) {
       return Status::failure(Outcome::ProtocolFailure, "payload contains an unknown field identifier");
@@ -39,7 +73,7 @@ constexpr std::size_t kFramePrefixBytes = 16;
       return Status::failure(Outcome::MalformedRequest, "payload is missing a required field");
     }
   }
-  return Status::ok();
+  return check_sizes(bag, sizes);
 }
 
 /// Builds the set of field identifiers a message may carry, from inclusive ranges.
@@ -55,13 +89,19 @@ constexpr std::size_t kFramePrefixBytes = 16;
 }
 
 /// Field ranges of a message that carries an authority context, evidence and bindings.
-[[nodiscard]] std::set<std::uint16_t> standard_ranges(const Limits& limits) {
-  const std::uint32_t edges_last = kEdgesBase + 5U * limits.max_batch_size;
+[[nodiscard]] std::set<std::uint16_t> standard_ranges() {
   return field_ranges({{1, 7},
                        {kAuthorityBase, kAuthorityBase + 7U},
                        {kEvidenceField, kEvidenceField},
-                       {kBindingsBase, kBindingsBase + 24U},
-                       {kEdgesBase, edges_last}});
+                       {kBindingsBase, kBindingsBase + 24U}});
+}
+
+/// The same with derivation edges, which only a publication carries.
+[[nodiscard]] std::set<std::uint16_t> publication_ranges(const Limits& limits) {
+  const std::uint32_t edges = std::min(limits.max_batch_size, kMaxEncodableEdges);
+  std::set<std::uint16_t> allowed = standard_ranges();
+  allowed.merge(field_ranges({{kEdgesBase, kEdgesBase + kFieldsPerEdge * edges}}));
+  return allowed;
 }
 
 void put_authority(FieldBag& bag, const AuthorityContext& authority, std::uint16_t base) {
@@ -82,6 +122,12 @@ void put_authority(FieldBag& bag, const AuthorityContext& authority, std::uint16
 [[nodiscard]] Result<AuthorityContext> take_authority(const FieldBag& bag, std::uint16_t base,
                                                       const Limits& limits) {
   static_cast<void>(limits);
+  const Status sizes = check_sizes(
+      bag, {{fid(base, 0), kU64}, {fid(base, 1), kU64}, {fid(base, 2), kU64}, {fid(base, 3), kU64},
+            {fid(base, 4), kU16}, {fid(base, 5), kU64}, {fid(base, 6), kU64}, {fid(base, 7), kU64}});
+  if (!sizes.is_ok()) {
+    return Result<AuthorityContext>::failure(sizes.outcome(), sizes.detail());
+  }
   AuthorityContext authority;
   authority.publisher.publisher = PublisherId::from_value(bag.u64(fid(base, 0)).value_or(0));
   authority.publisher.boot = WorkerBootId::from_value(bag.u64(fid(base, 1)).value_or(0));
@@ -153,10 +199,15 @@ void put_evidence(FieldBag& bag, const EvidenceVector& evidence, std::uint16_t f
   }
   std::vector<EvidenceEntry> entries;
   for (const EvidenceField known : kFields) {
-    const std::optional<std::uint64_t> value = nested->u64(static_cast<std::uint16_t>(known));
-    if (value.has_value()) {
-      entries.push_back(EvidenceEntry{known, *value});
+    const auto id = static_cast<std::uint16_t>(known);
+    if (!nested->has(id)) {
+      continue;
     }
+    const std::optional<std::uint64_t> value = nested->u64(id);
+    if (!value.has_value()) {
+      return Result<EvidenceVector>::failure(Outcome::ProtocolFailure, "malformed evidence generation");
+    }
+    entries.push_back(EvidenceEntry{known, *value});
   }
   return EvidenceVector::create(std::move(entries), limits);
 }
@@ -230,58 +281,82 @@ void put_bindings(FieldBag& bag, const Bindings& bindings, std::uint16_t base) {
   }
   Bindings bindings;
   std::uint16_t cursor = fid(base, 1);
+  bool complete = true;
   const auto next = [&cursor]() { return static_cast<std::uint16_t>(cursor++); };
+  const auto u64 = [&]() {
+    const std::optional<std::uint64_t> value = bag.u64(next());
+    complete = complete && value.has_value();
+    return value.value_or(0);
+  };
+  const auto u32 = [&]() {
+    const std::optional<std::uint32_t> value = bag.u32(next());
+    complete = complete && value.has_value();
+    return value.value_or(0);
+  };
+  const auto digest = [&]() {
+    const std::optional<Digest> value = bag.digest(next());
+    complete = complete && value.has_value();
+    return value.value_or(Digest{});
+  };
   if ((*presence & 0x01U) != 0) {
     PathBinding binding;
-    binding.path = PathId::from_value(bag.u64(next()).value_or(0));
-    binding.generation = PathAuthorityGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.decision_digest = bag.digest(next()).value_or(Digest{});
+    binding.path = PathId::from_value(u64());
+    binding.generation = PathAuthorityGeneration::from_value(u64());
+    binding.decision_digest = digest();
     bindings.path = binding;
   }
   if ((*presence & 0x02U) != 0) {
     PlannerBinding binding;
-    binding.request = PlannerRequestId::from_value(bag.u64(next()).value_or(0));
-    binding.generation = PlannerGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.candidate_rank = bag.u32(next()).value_or(0);
-    binding.plan_digest = bag.digest(next()).value_or(Digest{});
-    binding.selected_path = PathId::from_value(bag.u64(next()).value_or(0));
+    binding.request = PlannerRequestId::from_value(u64());
+    binding.generation = PlannerGeneration::from_value(u64());
+    binding.candidate_rank = u32();
+    binding.plan_digest = digest();
+    binding.selected_path = PathId::from_value(u64());
     bindings.planner = binding;
   }
   if ((*presence & 0x04U) != 0) {
     EcmpBinding binding;
-    binding.group = EcmpGroupId::from_value(bag.u64(next()).value_or(0));
-    binding.membership = MembershipGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.assignment = AssignmentGeneration::from_value(bag.u64(next()).value_or(0));
+    binding.group = EcmpGroupId::from_value(u64());
+    binding.membership = MembershipGeneration::from_value(u64());
+    binding.assignment = AssignmentGeneration::from_value(u64());
     bindings.ecmp = binding;
   }
   if ((*presence & 0x08U) != 0) {
     WeightedPathBinding binding;
-    binding.set = WeightedPathSetId::from_value(bag.u64(next()).value_or(0));
-    binding.policy = WeightPolicyGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.assignment = AssignmentGeneration::from_value(bag.u64(next()).value_or(0));
+    binding.set = WeightedPathSetId::from_value(u64());
+    binding.policy = WeightPolicyGeneration::from_value(u64());
+    binding.assignment = AssignmentGeneration::from_value(u64());
     bindings.weighted = binding;
   }
   if ((*presence & 0x10U) != 0) {
     AdaptationBinding binding;
-    binding.decision = AdaptationDecisionId::from_value(bag.u64(next()).value_or(0));
-    binding.generation = AdaptationGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.policy = PolicyGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.evidence = EvidenceGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.decision_digest = bag.digest(next()).value_or(Digest{});
+    binding.decision = AdaptationDecisionId::from_value(u64());
+    binding.generation = AdaptationGeneration::from_value(u64());
+    binding.policy = PolicyGeneration::from_value(u64());
+    binding.evidence = EvidenceGeneration::from_value(u64());
+    binding.decision_digest = digest();
     bindings.adaptation = binding;
   }
   if ((*presence & 0x20U) != 0) {
     ConvergenceBinding binding;
-    binding.plan = ConvergencePlanId::from_value(bag.u64(next()).value_or(0));
-    binding.generation = ConvergencePlanGeneration::from_value(bag.u64(next()).value_or(0));
-    binding.step = ConvergenceStepId::from_value(bag.u64(next()).value_or(0));
-    binding.completion_evidence = bag.digest(next()).value_or(Digest{});
+    binding.plan = ConvergencePlanId::from_value(u64());
+    binding.generation = ConvergencePlanGeneration::from_value(u64());
+    binding.step = ConvergenceStepId::from_value(u64());
+    binding.completion_evidence = digest();
     bindings.convergence = binding;
   }
   if ((*presence & 0x40U) != 0) {
     PolicyBinding binding;
-    binding.generation = PolicyGeneration::from_value(bag.u64(next()).value_or(0));
+    binding.generation = PolicyGeneration::from_value(u64());
     bindings.policy = binding;
+  }
+  if (!complete) {
+    return Result<Bindings>::failure(Outcome::ProtocolFailure, "binding field is missing or malformed");
+  }
+  for (const std::uint16_t field : bag.field_ids()) {
+    if (field >= cursor && field <= fid(base, 24)) {
+      return Result<Bindings>::failure(Outcome::ProtocolFailure, "binding field without its presence bit");
+    }
   }
   return Result<Bindings>::ok(bindings);
 }
@@ -307,7 +382,7 @@ void put_edges(FieldBag& bag, const std::vector<EdgeSpec>& edges, std::uint16_t 
   if (!count.has_value()) {
     return Result<std::vector<EdgeSpec>>::failure(Outcome::MalformedRequest, "missing derivation count");
   }
-  if (*count > limits.max_batch_size) {
+  if (*count > limits.max_batch_size || *count > kMaxEncodableEdges) {
     return Result<std::vector<EdgeSpec>>::failure(Outcome::ResourceLimit, "derivation batch exceeds the bound");
   }
   std::vector<EdgeSpec> edges;
@@ -316,10 +391,11 @@ void put_edges(FieldBag& bag, const std::vector<EdgeSpec>& edges, std::uint16_t 
   for (std::uint32_t i = 0; i < *count; ++i) {
     EdgeSpec spec;
     const std::optional<std::uint16_t> type = bag.u16(next());
-    spec.target = ProvenanceNodeId::from_value(bag.u64(next()).value_or(0));
+    const std::optional<std::uint64_t> target = bag.u64(next());
+    spec.target = ProvenanceNodeId::from_value(target.value_or(0));
     const std::optional<std::uint16_t> reason = bag.u16(next());
     const std::optional<std::uint16_t> source = bag.u16(next());
-    if (!type.has_value() || !reason.has_value() || !source.has_value()) {
+    if (!type.has_value() || !target.has_value() || !reason.has_value() || !source.has_value()) {
       return Result<std::vector<EdgeSpec>>::failure(Outcome::MalformedRequest, "malformed derivation edge");
     }
     spec.type = static_cast<EdgeType>(*type);
@@ -329,12 +405,23 @@ void put_edges(FieldBag& bag, const std::vector<EdgeSpec>& edges, std::uint16_t 
         to_string(spec.source) == "UNKNOWN") {
       return Result<std::vector<EdgeSpec>>::failure(Outcome::ProtocolFailure, "unknown derivation enum value");
     }
-    const Result<EvidenceVector> evidence = take_evidence(bag, next(), limits);
+    // The evidence of an edge travels as field 1 of a section of its own.
+    const std::optional<FieldBag> section = bag.nested(next(), limits);
+    if (!section.has_value() || !check_fields(*section, {1}, {1}).is_ok()) {
+      return Result<std::vector<EdgeSpec>>::failure(Outcome::ProtocolFailure, "malformed derivation evidence");
+    }
+    const Result<EvidenceVector> evidence = take_evidence(*section, 1, limits);
     if (!evidence.has_value()) {
       return Result<std::vector<EdgeSpec>>::failure(evidence.outcome(), evidence.detail());
     }
     spec.evidence = evidence.value();
     edges.push_back(std::move(spec));
+  }
+  for (const std::uint16_t field : bag.field_ids()) {
+    if (field > base + kFieldsPerEdge * *count) {
+      return Result<std::vector<EdgeSpec>>::failure(Outcome::ProtocolFailure,
+                                                    "payload carries more derivations than it counts");
+    }
   }
   return Result<std::vector<EdgeSpec>>::ok(std::move(edges));
 }
@@ -591,8 +678,9 @@ Result<FieldBag> FieldBag::decode(ByteSpan encoded, const Limits& limits) {
     if (length > encoded.size() - cursor) {
       return Result<FieldBag>::failure(Outcome::ProtocolFailure, "truncated payload field body");
     }
-    if (bag.fields_.find(field) != bag.fields_.end()) {
-      return Result<FieldBag>::failure(Outcome::ProtocolFailure, "duplicate payload field identifier");
+    if (!bag.fields_.empty() && field <= bag.fields_.rbegin()->first) {
+      return Result<FieldBag>::failure(Outcome::ProtocolFailure,
+                                       "duplicate or unordered payload field identifier");
     }
     bag.fields_[field] = ByteVector(encoded.begin() + static_cast<std::ptrdiff_t>(cursor),
                                     encoded.begin() + static_cast<std::ptrdiff_t>(cursor + length));
@@ -709,7 +797,7 @@ namespace {
   }
   codec::Reader reader(reinterpret_cast<const std::uint8_t*>(blob.data()), blob.size());
   std::vector<ProvenanceNode> nodes;
-  nodes.reserve(count);
+  nodes.reserve(std::min<std::size_t>(count, blob.size() / sizeof(std::uint32_t)));
   for (std::uint32_t i = 0; i < count; ++i) {
     const std::uint32_t length = reader.u32();
     if (reader.failed() || length > reader.remaining()) {
@@ -737,7 +825,7 @@ namespace {
   }
   codec::Reader reader(reinterpret_cast<const std::uint8_t*>(blob.data()), blob.size());
   std::vector<ProvenanceEdge> edges;
-  edges.reserve(count);
+  edges.reserve(std::min<std::size_t>(count, blob.size() / sizeof(std::uint32_t)));
   for (std::uint32_t i = 0; i < count; ++i) {
     const std::uint32_t length = reader.u32();
     if (reader.failed() || length > reader.remaining()) {
@@ -777,12 +865,16 @@ Result<RegistrationPayload> decode_registration(ByteSpan payload, const Limits& 
   if (!bag.has_value()) {
     return Result<RegistrationPayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), {1, 2, 3, 4, 5, 6, 7}, {1, 2, 3, 4, 5, 7});
+  const Status fields = check_fields(bag.value(), {1, 2, 3, 4, 5, 6, 7}, {1, 2, 3, 4, 5, 7},
+                                     {{1, kU16}, {2, kU64}, {3, kU64}, {4, kU64}, {5, kU16}, {6, kU64}, {7, kU16}});
   if (!fields.is_ok()) {
     return Result<RegistrationPayload>::failure(fields.outcome(), fields.detail());
   }
   RegistrationPayload registration;
   registration.role = bag->u16(1).value_or(0);
+  if (registration.role > 1U) {
+    return Result<RegistrationPayload>::failure(Outcome::ProtocolFailure, "unknown session role");
+  }
   registration.identity.publisher = PublisherId::from_value(bag->u64(2).value_or(0));
   registration.identity.boot = WorkerBootId::from_value(bag->u64(3).value_or(0));
   registration.identity.epoch = CoordinatorEpoch::from_value(bag->u64(4).value_or(0));
@@ -822,9 +914,13 @@ Result<HelloAckPayload> decode_hello_ack(ByteSpan payload, const Limits& limits)
   if (!bag.has_value()) {
     return Result<HelloAckPayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), {1, 2, 3, 4, 5}, {1, 2, 3, 4});
+  const Status fields = check_fields(bag.value(), {1, 2, 3, 4, 5}, {1, 2, 3, 4},
+                                     {{1, kU64}, {2, kU8}, {3, kU32}, {4, kU16}});
   if (!fields.is_ok()) {
     return Result<HelloAckPayload>::failure(fields.outcome(), fields.detail());
+  }
+  if (flag_is_malformed(bag.value(), 2)) {
+    return Result<HelloAckPayload>::failure(Outcome::ProtocolFailure, "malformed acknowledgement flag");
   }
   HelloAckPayload ack;
   ack.epoch = CoordinatorEpoch::from_value(bag->u64(1).value_or(0));
@@ -836,6 +932,9 @@ Result<HelloAckPayload> decode_hello_ack(ByteSpan payload, const Limits& limits)
 }
 
 Status encode_publication(const PublicationPayload& payload, ByteVector& out, const Limits& limits) {
+  if (payload.edges.size() > limits.max_batch_size || payload.edges.size() > kMaxEncodableEdges) {
+    return Status::failure(Outcome::ResourceLimit, "derivation batch exceeds the bound");
+  }
   FieldBag bag;
   bag.set_u64(1, payload.key.route.value());
   bag.set_text(2, payload.key.semantic_key);
@@ -856,8 +955,8 @@ Result<PublicationPayload> decode_publication(ByteSpan payload, const Limits& li
   if (!bag.has_value()) {
     return Result<PublicationPayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), standard_ranges(limits),
-                                     {1, 2, 3, 4, 5, 6});
+  const Status fields = check_fields(bag.value(), publication_ranges(limits), {1, 2, 3, 4, 5, 6},
+                                     {{1, kU64}, {3, kU64}, {4, kDigest}, {5, kU16}, {6, kU16}, {7, kU16}});
   if (!fields.is_ok()) {
     return Result<PublicationPayload>::failure(fields.outcome(), fields.detail());
   }
@@ -931,9 +1030,13 @@ Result<AdministrativePayload> decode_administrative(ByteSpan payload, const Limi
   if (!bag.has_value()) {
     return Result<AdministrativePayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), standard_ranges(limits), {1, 2, 3, 4, 5});
+  const Status fields = check_fields(bag.value(), standard_ranges(), {1, 2, 3, 4, 5},
+                                     {{1, kU64}, {3, kU64}, {4, kU16}, {5, kU16}, {6, kDigest}, {7, kU8}});
   if (!fields.is_ok()) {
     return Result<AdministrativePayload>::failure(fields.outcome(), fields.detail());
+  }
+  if (flag_is_malformed(bag.value(), 7)) {
+    return Result<AdministrativePayload>::failure(Outcome::ProtocolFailure, "malformed administrative flag");
   }
   AdministrativePayload administrative;
   const Result<LineageKey> key = take_key(bag.value(), 1, 2, limits);
@@ -993,7 +1096,7 @@ Result<CorrectionPayload> decode_correction(ByteSpan payload, const Limits& limi
                                  {kAuthorityBase, static_cast<std::uint16_t>(kAuthorityBase + 7)},
                                  {kEvidenceField, kEvidenceField},
                                  {kBindingsBase, static_cast<std::uint16_t>(kBindingsBase + 24)}}),
-                   {1, 2, 3, 5});
+                   {1, 2, 3, 5}, {{1, kU64}, {3, kU64}, {4, kDigest}, {5, kU16}});
   if (!fields.is_ok()) {
     return Result<CorrectionPayload>::failure(fields.outcome(), fields.detail());
   }
@@ -1048,7 +1151,8 @@ Result<DeclarationPayload> decode_declaration(ByteSpan payload, const Limits& li
   if (!bag.has_value()) {
     return Result<DeclarationPayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), standard_ranges(limits), {1, 2, 3, 6, 7});
+  const Status fields = check_fields(bag.value(), standard_ranges(), {1, 2, 3, 6, 7},
+                                     {{1, kU64}, {3, kU16}, {4, kU64}, {5, kU64}, {6, kU16}, {7, kU16}});
   if (!fields.is_ok()) {
     return Result<DeclarationPayload>::failure(fields.outcome(), fields.detail());
   }
@@ -1112,7 +1216,8 @@ Result<LinkPayload> decode_link(ByteSpan payload, const Limits& limits) {
                    field_ranges({{1, 7},
                                  {kAuthorityBase, static_cast<std::uint16_t>(kAuthorityBase + 7)},
                                  {kEvidenceField, kEvidenceField}}),
-                   {1, 2, 3, 4, 5, 6, 7});
+                   {1, 2, 3, 4, 5, 6, 7},
+                   {{1, kU64}, {3, kU16}, {4, kU64}, {5, kU64}, {6, kU16}, {7, kU16}});
   if (!fields.is_ok()) {
     return Result<LinkPayload>::failure(fields.outcome(), fields.detail());
   }
@@ -1166,7 +1271,9 @@ Result<DependencyPayload> decode_dependency(ByteSpan payload, const Limits& limi
   if (!bag.has_value()) {
     return Result<DependencyPayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), field_ranges({{1, 8}, {100, 107}}), {1, 6, 7, 8, 100});
+  const Status fields = check_fields(
+      bag.value(), field_ranges({{1, 8}, {100, 107}}), {1, 6, 7, 8, 100},
+      {{1, kU16}, {2, kU64}, {3, kU64}, {4, kU64}, {5, kU64}, {6, kU64}, {7, kU64}, {8, kU64}});
   if (!fields.is_ok()) {
     return Result<DependencyPayload>::failure(fields.outcome(), fields.detail());
   }
@@ -1216,6 +1323,12 @@ void encode_publication_body(const Publication& publication, FieldBag& body) {
 
 Result<Publication> decode_publication_body(const FieldBag& body, const Limits& limits) {
   static_cast<void>(limits);
+  const Status fields = check_fields(
+      body, field_ranges({{1, 8}}), field_ranges({{1, 8}}),
+      {{1, kU64}, {2, kU64}, {3, kU64}, {4, kU64}, {5, kU16}, {6, kU16}, {7, kU32}});
+  if (!fields.is_ok()) {
+    return Result<Publication>::failure(Outcome::ProtocolFailure, fields.detail());
+  }
   const std::optional<std::uint32_t> edge_count = body.u32(7);
   if (!edge_count.has_value() || !body.u64(1).has_value() || !body.u64(2).has_value()) {
     return Result<Publication>::failure(Outcome::ProtocolFailure, "malformed publication body");
@@ -1265,6 +1378,13 @@ void encode_lineage_body(const LineageView& view, FieldBag& body) {
 }
 
 Result<LineageView> decode_lineage_body(const FieldBag& body, const Limits& limits) {
+  const Status fields = check_fields(
+      body, field_ranges({{1, 13}}), field_ranges({{1, 13}}),
+      {{1, kU64}, {2, kU64}, {4, kU16}, {5, kU64}, {6, kU64}, {7, kU64}, {8, kU64}, {9, kU64},
+       {10, kU64}, {11, kU64}, {12, kU16}, {13, kDigest}});
+  if (!fields.is_ok()) {
+    return Result<LineageView>::failure(Outcome::ProtocolFailure, fields.detail());
+  }
   const Result<LineageKey> key = take_key(body, 2, 3, limits);
   if (!key.has_value()) {
     return Result<LineageView>::failure(key.outcome(), key.detail());
@@ -1303,6 +1423,10 @@ void encode_nodes_body(const std::vector<ProvenanceNode>& nodes, FieldBag& body)
 }
 
 Result<std::vector<ProvenanceNode>> decode_nodes_body(const FieldBag& body, const Limits& limits) {
+  const Status fields = check_fields(body, {1, 2}, {1, 2}, {{1, kU64}});
+  if (!fields.is_ok()) {
+    return Result<std::vector<ProvenanceNode>>::failure(Outcome::ProtocolFailure, fields.detail());
+  }
   const std::optional<std::uint64_t> count = body.u64(1);
   if (!count.has_value()) {
     return Result<std::vector<ProvenanceNode>>::failure(Outcome::ProtocolFailure, "malformed node body");
@@ -1355,6 +1479,13 @@ void encode_explanation_body(const Explanation& explanation, FieldBag& body) {
 }
 
 Result<Explanation> decode_explanation_body(const FieldBag& body, const Limits& limits) {
+  const Status fields = check_fields(
+      body, field_ranges({{1, 13}}), field_ranges({{1, 13}}),
+      {{1, kU64}, {2, kU16}, {3, kU64}, {4, kU64}, {6, kU16}, {7, kU16}, {11, kU64}, {12, kDigest}});
+  if (!fields.is_ok() || flag_is_malformed(body, 8) || flag_is_malformed(body, 9) ||
+      flag_is_malformed(body, 10)) {
+    return Result<Explanation>::failure(Outcome::ProtocolFailure, "malformed explanation body");
+  }
   Explanation explanation;
   explanation.subject = ProvenanceNodeId::from_value(body.u64(1).value_or(0));
   const std::uint16_t mode = body.u16(2).value_or(0xFFFFU);
@@ -1408,8 +1539,8 @@ Result<Explanation> decode_explanation_body(const FieldBag& body, const Limits& 
     const std::uint16_t step_currentness = step.u16();
     const std::uint8_t historically_valid = step.u8();
     const std::uint8_t current = step.u8();
-    static_cast<void>(step.u16());
-    if (step.failed() || !step.at_end()) {
+    const std::uint16_t reserved = step.u16();
+    if (step.failed() || !step.at_end() || historically_valid > 1U || current > 1U || reserved != 0) {
       return Result<Explanation>::failure(Outcome::ProtocolFailure, "malformed explanation step record");
     }
     parsed.type = static_cast<EdgeType>(type);
@@ -1468,6 +1599,13 @@ void encode_snapshot_body(const Snapshot& snapshot, FieldBag& body) {
 }
 
 Result<Snapshot> decode_snapshot_body(const FieldBag& body, const Limits& limits) {
+  const Status fields = check_fields(
+      body, field_ranges({{1, 17}}), field_ranges({{1, 17}}),
+      {{1, kU64}, {2, kU64}, {4, kU16}, {5, kU64}, {6, kU64}, {7, kU64}, {8, kU64}, {9, kU64},
+       {10, kU64}, {11, kU16}, {12, kDigest}, {14, kU64}, {16, kU64}});
+  if (!fields.is_ok() || flag_is_malformed(body, 13)) {
+    return Result<Snapshot>::failure(Outcome::ProtocolFailure, "malformed snapshot body");
+  }
   Snapshot snapshot;
   snapshot.lineage = RouteLineageId::from_value(body.u64(1).value_or(0));
   snapshot.key.route = RouteId::from_value(body.u64(2).value_or(0));
@@ -1527,6 +1665,12 @@ void encode_watermarks_body(const DependencyWatermarks& marks, FieldBag& body) {
 }
 
 Result<DependencyWatermarks> decode_watermarks_body(const FieldBag& body) {
+  const Status fields = check_fields(
+      body, field_ranges({{1, 7}}), field_ranges({{1, 7}}),
+      {{1, kU64}, {2, kU64}, {3, kU64}, {4, kU64}, {5, kU64}, {6, kU64}, {7, kDigest}});
+  if (!fields.is_ok()) {
+    return Result<DependencyWatermarks>::failure(Outcome::ProtocolFailure, fields.detail());
+  }
   DependencyWatermarks marks;
   marks.store_generation = ProvenanceGeneration::from_value(body.u64(1).value_or(0));
   marks.path_authority_generation = PathAuthorityGeneration::from_value(body.u64(2).value_or(0));
@@ -1551,7 +1695,8 @@ Result<FencePayload> decode_fence(ByteSpan payload, const Limits& limits) {
   if (!bag.has_value()) {
     return Result<FencePayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), field_ranges({{1, 2}, {100, 107}}), {1, 2, 100});
+  const Status fields = check_fields(bag.value(), field_ranges({{1, 2}, {100, 107}}), {1, 2, 100},
+                                     {{1, kU64}, {2, kU64}});
   if (!fields.is_ok()) {
     return Result<FencePayload>::failure(fields.outcome(), fields.detail());
   }
@@ -1583,7 +1728,9 @@ Result<QueryPayload> decode_query(ByteSpan payload, const Limits& limits) {
   if (!bag.has_value()) {
     return Result<QueryPayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), field_ranges({{1, 7}}), {});
+  const Status fields = check_fields(
+      bag.value(), field_ranges({{1, 7}}), {},
+      {{1, kU64}, {2, kU64}, {3, kU16}, {4, kU32}, {5, kU32}, {6, kU32}, {7, kU16}});
   if (!fields.is_ok()) {
     return Result<QueryPayload>::failure(fields.outcome(), fields.detail());
   }
@@ -1621,7 +1768,7 @@ Result<ResponsePayload> decode_response(ByteSpan payload, const Limits& limits) 
   if (!bag.has_value()) {
     return Result<ResponsePayload>::failure(bag.outcome(), bag.detail());
   }
-  const Status fields = check_fields(bag.value(), {1, 2, 3}, {1});
+  const Status fields = check_fields(bag.value(), {1, 2, 3}, {1}, {{1, kU16}});
   if (!fields.is_ok()) {
     return Result<ResponsePayload>::failure(fields.outcome(), fields.detail());
   }

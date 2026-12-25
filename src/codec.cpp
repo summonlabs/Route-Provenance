@@ -53,7 +53,8 @@ bool read_evidence(Reader& reader, EvidenceVector& out, const Limits& limits) {
     EvidenceEntry entry;
     entry.field = static_cast<EvidenceField>(reader.u16());
     entry.value = reader.u64();
-    if (reader.failed()) {
+    // The writer stores the canonical order; anything else is not an encoding it produced.
+    if (reader.failed() || (!entries.empty() && entry.field <= entries.back().field)) {
       return false;
     }
     entries.push_back(entry);
@@ -287,8 +288,8 @@ bool read_node(Reader& reader, ProvenanceNode& out, const Limits& limits) {
   const auto currentness_raw = reader.u16();
   const std::uint8_t revalidation = reader.u8();
   const std::uint8_t revalidated = reader.u8();
-  static_cast<void>(reader.u16());
-  if (reader.failed()) {
+  const std::uint16_t reserved = reader.u16();
+  if (reader.failed() || reserved != 0) {
     return false;
   }
   node.kind = static_cast<NodeKind>(kind_raw);
@@ -320,7 +321,7 @@ bool read_node(Reader& reader, ProvenanceNode& out, const Limits& limits) {
   node.route_state_digest = reader.digest();
   const std::uint8_t has_compacted = reader.u8();
   const Digest compacted = reader.digest();
-  if (reader.failed() || has_compacted > 1U) {
+  if (reader.failed() || has_compacted > 1U || (has_compacted == 0U && !compacted.is_zero())) {
     return false;
   }
   if (corrects != 0) {
@@ -369,8 +370,8 @@ bool read_edge(Reader& reader, ProvenanceEdge& out, const Limits& limits) {
   const auto type_raw = reader.u16();
   const auto reason_raw = reader.u16();
   const auto source_raw = reader.u16();
-  static_cast<void>(reader.u16());
-  if (reader.failed()) {
+  const std::uint16_t reserved = reader.u16();
+  if (reader.failed() || reserved != 0) {
     return false;
   }
   edge.type = static_cast<EdgeType>(type_raw);
@@ -417,9 +418,9 @@ bool read_attempt(Reader& reader, StoredAttempt& out, const Limits& limits) {
   const auto outcome_raw = reader.u16();
   const auto lifecycle_raw = reader.u16();
   const auto currentness_raw = reader.u16();
-  static_cast<void>(reader.u16());
+  const std::uint16_t reserved = reader.u16();
   const std::uint32_t edge_count = reader.u32();
-  if (reader.failed() || edge_count > limits.max_edges_per_lineage) {
+  if (reader.failed() || reserved != 0 || edge_count > limits.max_edges_per_lineage) {
     return false;
   }
   attempt.outcome = static_cast<Outcome>(outcome_raw);

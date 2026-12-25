@@ -54,6 +54,10 @@ class StrongId {
     if (text.empty() || text.size() > 20) {
       return std::nullopt;
     }
+    if (text.front() == '0') {
+      // Zero is never valid, and a leading zero is not the canonical spelling.
+      return std::nullopt;
+    }
     std::uint64_t value = 0;
     for (const char ch : text) {
       if (ch < '0' || ch > '9') {

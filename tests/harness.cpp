@@ -45,18 +45,6 @@ std::vector<std::string>& current_failures() {
   return failures;
 }
 
-[[nodiscard]] std::string narrow(const std::wstring& text) {
-  if (text.empty()) {
-    return std::string{};
-  }
-  const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                                       nullptr, 0, nullptr, nullptr);
-  std::string out(static_cast<std::size_t>(size), '\0');
-  static_cast<void>(WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                                        out.data(), size, nullptr, nullptr));
-  return out;
-}
-
 [[nodiscard]] std::wstring widen(const std::string& text) {
   if (text.empty()) {
     return std::wstring{};

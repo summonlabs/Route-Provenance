@@ -143,6 +143,8 @@ struct DependencySnapshot {
   Digest digest;
 };
 
+class ProvenanceStore;
+
 /// Two-phase publication: capture dependencies, build and validate the record, reacquire,
 /// verify that the bindings are still current, then commit. No broad lock is held across the
 /// build phase, so an external dependency advance cannot be blocked by a slow derivation.

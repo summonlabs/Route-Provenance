@@ -4,9 +4,12 @@
 // Read-only commands work offline against a store file. Mutation commands require a live
 // coordinator session, because publication authority is not a local privilege.
 #include <algorithm>
-#include <fstream>
+#include <cstdint>
 #include <iostream>
-#include <sstream>
+#include <limits>
+#include <optional>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -28,7 +31,9 @@ struct Arguments {
   std::string store_b;
   std::string connect;
   std::string key;
-  std::string mode = "FULL_ANCESTRY";
+  route_provenance::ExplainMode mode = route_provenance::ExplainMode::FullAncestry;
+  route_provenance::EdgeType edge = route_provenance::EdgeType::AuthorizedBy;
+  route_provenance::ReasonCode reason = route_provenance::ReasonCode::RouteReplaced;
   std::uint64_t lineage = 0;
   std::uint64_t node = 0;
   std::uint64_t route = 0;
@@ -36,12 +41,13 @@ struct Arguments {
   std::uint64_t boot = 0;
   std::uint64_t epoch = 0;
   std::uint64_t target = 0;
+  std::uint64_t generation = 0;
   std::uint32_t depth = 0;
   std::uint32_t limit = 0;
 };
 
 [[nodiscard]] bool parse_u64(const std::string& text, std::uint64_t& out) {
-  if (text.empty() || text.size() > 19) {
+  if (text.empty()) {
     return false;
   }
   std::uint64_t result = 0;
@@ -49,7 +55,11 @@ struct Arguments {
     if (ch < '0' || ch > '9') {
       return false;
     }
-    result = result * 10U + static_cast<std::uint64_t>(ch - '0');
+    const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+    if (result > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U) {
+      return false;
+    }
+    result = result * 10U + digit;
   }
   out = result;
   return true;
@@ -61,19 +71,139 @@ void usage() {
             << "commands:\n"
             << "  version\n"
             << "  store inspect     --store <path>\n"
-            << "  lineage list      (--store <path> | --connect <ip:port>)\n"
-            << "  lineage show      --lineage <id> (--store | --connect)\n"
+            << "  lineage list      --store <path>\n"
+            << "  lineage show      --lineage <id> (--store <path> | --connect <ip:port>)\n"
             << "  provenance show   --node <id> (--store | --connect)\n"
-            << "  ancestry          --node <id> [--depth N] (--store | --connect)\n"
-            << "  descendants       --node <id> [--depth N] (--store | --connect)\n"
-            << "  cause             --node <id> [--mode MODE] (--store | --connect)\n"
-            << "  snapshot          --lineage <id> (--store | --connect)\n"
+            << "  ancestry          --node <id> [--depth N] [--limit N] (--store | --connect)\n"
+            << "  descendants       --node <id> [--depth N] [--limit N] (--store | --connect)\n"
+            << "  cause             --node <id> [--mode MODE] [--depth N] [--limit N]\n"
+            << "                    (--store | --connect)\n"
+            << "  snapshot          --lineage <id> (--store [--limit N] | --connect)\n"
             << "  diff              --store <a> --store-b <b> --lineage <id>\n"
             << "  supersede         --connect <ip:port> --publisher N --boot N --epoch N\n"
-            << "                    --route N --key <text> --target <node> --reason CODE\n"
+            << "                    --route N --key <text> --target <node> --generation N\n"
+            << "                    [--reason CODE]\n"
             << "  withdraw | revoke | retire | revalidate | invalidate | correct\n"
-            << "                    --connect ... --target <node>\n"
-            << "  link              --connect ... --target <from> --node <to> --edge TYPE\n";
+            << "                    --connect ... --route N --key <text> --target <node>\n"
+            << "  link              --connect ... --route N --key <text> --target <from>\n"
+            << "                    --node <to> --edge TYPE\n"
+            << "Online queries take --publisher, --boot and --epoch too; without them the session\n"
+            << "uses an identity of its own and the epoch the coordinator announces.\n";
+}
+
+/// Options a command line may carry besides the source (--store or --connect).
+struct CommandSpec {
+  bool known = false;
+  bool offline = false;
+  bool online = false;
+  std::set<std::string> required;
+  std::set<std::string> optional;
+};
+
+[[nodiscard]] CommandSpec command_spec(const Arguments& arguments) {
+  const std::string& command = arguments.command;
+  const std::string& subcommand = arguments.subcommand;
+  if (command == "store" && subcommand == "inspect") {
+    return {true, true, false, {}, {}};
+  }
+  if (command == "lineage" && (subcommand == "list" || subcommand.empty())) {
+    return {true, true, false, {}, {}};
+  }
+  if (command == "lineage" && subcommand == "show") {
+    return {true, true, true, {"--lineage"}, {}};
+  }
+  if (command == "provenance" && subcommand == "show") {
+    return {true, true, true, {"--node"}, {}};
+  }
+  if (!subcommand.empty()) {
+    return {};
+  }
+  if (command == "ancestry" || command == "descendants") {
+    return {true, true, true, {"--node"}, {"--depth", "--limit"}};
+  }
+  if (command == "cause") {
+    return {true, true, true, {"--node"}, {"--mode", "--depth", "--limit"}};
+  }
+  if (command == "snapshot") {
+    if (arguments.connect.empty()) {
+      return {true, true, true, {"--lineage"}, {"--limit"}};
+    }
+    return {true, true, true, {"--lineage"}, {}};
+  }
+  if (command == "diff") {
+    return {true, true, false, {"--store-b", "--lineage"}, {}};
+  }
+  CommandSpec mutation{true, false, true,
+                       {"--publisher", "--boot", "--epoch", "--route", "--key", "--target"}, {}};
+  if (command == "supersede" || command == "replace") {
+    mutation.required.insert("--generation");
+    mutation.optional.insert("--reason");
+    return mutation;
+  }
+  if (command == "link") {
+    mutation.required.insert("--node");
+    mutation.required.insert("--edge");
+    return mutation;
+  }
+  if (command == "withdraw" || command == "revoke" || command == "retire" ||
+      command == "revalidate" || command == "invalidate" || command == "correct") {
+    return mutation;
+  }
+  return {};
+}
+
+/// Names what is wrong with a command line; empty when the command can run.
+[[nodiscard]] std::string check_command_line(const Arguments& arguments,
+                                             const std::set<std::string>& given) {
+  const CommandSpec spec = command_spec(arguments);
+  if (!spec.known) {
+    return "unknown command " + arguments.command +
+           (arguments.subcommand.empty() ? std::string{} : " " + arguments.subcommand);
+  }
+  const bool store = given.count("--store") != 0;
+  const bool connect = given.count("--connect") != 0;
+  if (store && connect) {
+    return "--store and --connect exclude each other";
+  }
+  if (connect && !spec.online) {
+    return "this command reads a store file and needs --store";
+  }
+  if (store && !spec.offline) {
+    return "this command needs a live coordinator and --connect";
+  }
+  if (!store && !connect) {
+    return spec.offline ? (spec.online ? "--store or --connect is required" : "--store is required")
+                        : "--connect is required";
+  }
+  for (const std::string& name : spec.required) {
+    if (given.count(name) == 0) {
+      return name + " is required";
+    }
+  }
+  for (const std::string& name : given) {
+    const bool source = name == "--store" || name == "--connect";
+    const bool identity = connect && (name == "--publisher" || name == "--boot" || name == "--epoch");
+    if (!source && !identity && spec.required.count(name) == 0 && spec.optional.count(name) == 0) {
+      return name + " does not apply to this command";
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] int malformed(const std::string& detail) {
+  std::cout << "outcome=MALFORMED_REQUEST detail=" << detail << "\n";
+  return 2;
+}
+
+/// A session identity nobody else uses. A query must neither replace a live publisher nor come
+/// back with a worker boot that the end of an earlier session has fenced.
+[[nodiscard]] std::uint64_t fresh_identity() {
+  std::random_device device;
+  std::uint64_t value = 0;
+  while (value == 0) {
+    value = (static_cast<std::uint64_t>(device()) << 32U) ^ static_cast<std::uint64_t>(device());
+  }
+  return value;
 }
 
 [[nodiscard]] Status load_store(const Arguments& arguments, ProvenanceStore& store) {
@@ -118,77 +248,95 @@ void print_nodes(const std::vector<route_provenance::ProvenanceNode>& nodes) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+namespace {
+
+int run(int argc, char** argv) {
+  static const std::set<std::string> kOptions{
+      "--store", "--store-b", "--connect", "--key",    "--mode",   "--edge",       "--reason", "--lineage",
+      "--node",  "--route",   "--publisher", "--boot", "--epoch",  "--target",     "--generation",
+      "--depth", "--limit"};
   Arguments arguments;
   std::vector<std::string> positional;
+  std::set<std::string> given;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    const auto next = [&](std::string& target) {
-      if (i + 1 < argc) {
-        target = argv[++i];
-      }
-    };
-    std::string value;
-    if (arg == "--store") {
-      next(arguments.store);
-    } else if (arg == "--store-b") {
-      next(arguments.store_b);
-    } else if (arg == "--connect") {
-      next(arguments.connect);
-    } else if (arg == "--key") {
-      next(arguments.key);
-    } else if (arg == "--mode") {
-      next(arguments.mode);
-    } else if (arg == "--edge") {
-      next(value);
-      arguments.mode = value;
-    } else if (arg == "--lineage") {
-      next(value);
-      static_cast<void>(parse_u64(value, arguments.lineage));
-    } else if (arg == "--node") {
-      next(value);
-      static_cast<void>(parse_u64(value, arguments.node));
-    } else if (arg == "--route") {
-      next(value);
-      static_cast<void>(parse_u64(value, arguments.route));
-    } else if (arg == "--publisher") {
-      next(value);
-      static_cast<void>(parse_u64(value, arguments.publisher));
-    } else if (arg == "--boot") {
-      next(value);
-      static_cast<void>(parse_u64(value, arguments.boot));
-    } else if (arg == "--epoch") {
-      next(value);
-      static_cast<void>(parse_u64(value, arguments.epoch));
-    } else if (arg == "--target") {
-      next(value);
-      static_cast<void>(parse_u64(value, arguments.target));
-    } else if (arg == "--reason") {
-      next(arguments.key.empty() ? arguments.mode : arguments.mode);
-      next(value);
-    } else if (arg == "--depth") {
-      next(value);
-      std::uint64_t parsed = 0;
-      static_cast<void>(parse_u64(value, parsed));
-      arguments.depth = static_cast<std::uint32_t>(parsed);
-    } else if (arg == "--limit") {
-      next(value);
-      std::uint64_t parsed = 0;
-      static_cast<void>(parse_u64(value, parsed));
-      arguments.limit = static_cast<std::uint32_t>(parsed);
-    } else if (arg == "--help" || arg == "-h") {
+    if (arg == "--help" || arg == "-h") {
       usage();
       return 0;
-    } else if (arg.rfind("--", 0) == 0) {
-      std::cout << "unknown_option=" << arg << "\n";
-      return 2;
-    } else {
+    }
+    if (kOptions.count(arg) == 0) {
+      if (arg.rfind("-", 0) == 0) {
+        std::cout << "unknown_option=" << arg << "\n";
+        return 2;
+      }
       positional.push_back(arg);
+      continue;
+    }
+    if (i + 1 >= argc || kOptions.count(argv[i + 1]) != 0 || std::string(argv[i + 1]).empty()) {
+      return malformed(arg + " needs a value");
+    }
+    if (!given.insert(arg).second) {
+      return malformed(arg + " is given twice");
+    }
+    const std::string value = argv[++i];
+    if (arg == "--store") {
+      arguments.store = value;
+    } else if (arg == "--store-b") {
+      arguments.store_b = value;
+    } else if (arg == "--connect") {
+      arguments.connect = value;
+    } else if (arg == "--key") {
+      arguments.key = value;
+    } else if (arg == "--mode") {
+      const std::optional<route_provenance::ExplainMode> mode = route_provenance::parse_explain_mode(value);
+      if (!mode.has_value()) {
+        return malformed("unknown --mode " + value);
+      }
+      arguments.mode = *mode;
+    } else if (arg == "--edge") {
+      const std::optional<route_provenance::EdgeType> edge = route_provenance::parse_edge_type(value);
+      if (!edge.has_value()) {
+        return malformed("unknown --edge " + value);
+      }
+      arguments.edge = *edge;
+    } else if (arg == "--reason") {
+      const std::optional<route_provenance::ReasonCode> reason = route_provenance::parse_reason_code(value);
+      if (!reason.has_value()) {
+        return malformed("unknown --reason " + value);
+      }
+      arguments.reason = *reason;
+    } else {
+      std::uint64_t number = 0;
+      const bool bound = arg == "--depth" || arg == "--limit";
+      if (!parse_u64(value, number) || (!bound && number == 0) ||
+          (bound && number > std::numeric_limits<std::uint32_t>::max())) {
+        return malformed("invalid " + arg + " " + value);
+      }
+      if (arg == "--lineage") {
+        arguments.lineage = number;
+      } else if (arg == "--node") {
+        arguments.node = number;
+      } else if (arg == "--route") {
+        arguments.route = number;
+      } else if (arg == "--publisher") {
+        arguments.publisher = number;
+      } else if (arg == "--boot") {
+        arguments.boot = number;
+      } else if (arg == "--epoch") {
+        arguments.epoch = number;
+      } else if (arg == "--target") {
+        arguments.target = number;
+      } else if (arg == "--generation") {
+        arguments.generation = number;
+      } else if (arg == "--depth") {
+        arguments.depth = static_cast<std::uint32_t>(number);
+      } else {
+        arguments.limit = static_cast<std::uint32_t>(number);
+      }
     }
   }
   if (positional.size() > 2) {
-    usage();
-    return 2;
+    return malformed("unexpected argument " + positional[2]);
   }
   if (!positional.empty()) {
     arguments.command = positional[0];
@@ -196,17 +344,20 @@ int main(int argc, char** argv) {
   if (positional.size() > 1) {
     arguments.subcommand = positional[1];
   }
-
   if (arguments.command == "version" || arguments.command.empty()) {
+    if (!arguments.subcommand.empty() || !given.empty()) {
+      return malformed(arguments.command.empty() ? "a command is required"
+                                                 : "version takes no further arguments");
+    }
     std::cout << route_provenance::version_report();
     return 0;
   }
+  const std::string complaint = check_command_line(arguments, given);
+  if (!complaint.empty()) {
+    return malformed(complaint);
+  }
 
   if (arguments.command == "store" && arguments.subcommand == "inspect") {
-    if (arguments.store.empty()) {
-      std::cout << "outcome=MALFORMED_REQUEST detail=--store is required\n";
-      return 2;
-    }
     route_provenance::Limits limits;
     const route_provenance::Result<route_provenance::StoreImage> image =
         route_provenance::read_store_image(arguments.store, limits);
@@ -254,43 +405,61 @@ int main(int argc, char** argv) {
     }
     client_options.port = static_cast<std::uint16_t>(port);
     route_provenance::ProvenanceClient client(client_options);
-    std::string error;
-    const Status connected = client.connect(error);
-    if (!connected.is_ok()) {
-      std::cout << "outcome=" << route_provenance::to_string(connected.outcome())
-                << " detail=" << error << "\n";
-      return 3;
-    }
-    const route_provenance::PublisherId publisher = route_provenance::PublisherId::from_value(
-        arguments.publisher == 0 ? 100 : arguments.publisher);
-    const route_provenance::WorkerBootId boot = route_provenance::WorkerBootId::from_value(
-        arguments.boot == 0 ? 1 : arguments.boot);
-    const route_provenance::CoordinatorEpoch epoch = route_provenance::CoordinatorEpoch::from_value(
-        arguments.epoch == 0 ? 1 : arguments.epoch);
     route_provenance::RegistrationPayload registration;
     registration.role = 0;
-    registration.identity = route_provenance::PublisherIdentity{publisher, boot, epoch};
+    registration.identity = route_provenance::PublisherIdentity{
+        route_provenance::PublisherId::from_value(arguments.publisher == 0 ? fresh_identity()
+                                                                           : arguments.publisher),
+        route_provenance::WorkerBootId::from_value(arguments.boot == 0 ? fresh_identity() : arguments.boot),
+        route_provenance::CoordinatorEpoch::from_value(arguments.epoch == 0 ? 1 : arguments.epoch)};
     registration.scope = route_provenance::AuthorityScope::fabric();
-    const route_provenance::Result<route_provenance::HelloAckPayload> ack = client.hello(registration);
-    if (!ack.has_value() || !ack.value().accepted) {
-      std::cout << "outcome=" << route_provenance::to_string(ack.outcome())
+    for (int attempt = 0;; ++attempt) {
+      std::string error;
+      const Status connected = client.connect(error);
+      if (!connected.is_ok()) {
+        std::cout << "outcome=" << route_provenance::to_string(connected.outcome())
+                  << " detail=" << error << "\n";
+        return 3;
+      }
+      const route_provenance::Result<route_provenance::HelloAckPayload> ack = client.hello(registration);
+      if (ack.has_value() && ack.value().accepted) {
+        break;
+      }
+      if (attempt == 0 && arguments.epoch == 0 && ack.has_value() && ack.value().epoch.valid() &&
+          ack.value().epoch != registration.identity.epoch) {
+        // No epoch was given: the refusal announces the current one.
+        registration.identity.epoch = ack.value().epoch;
+        client.close();
+        continue;
+      }
+      std::cout << "outcome="
+                << route_provenance::to_string(ack.has_value() ? Outcome::SessionRejected : ack.outcome())
                 << " detail=" << (ack.has_value() ? ack.value().detail : ack.detail()) << "\n";
       return 3;
     }
-
     const auto context = [&]() {
       route_provenance::AuthorityContext authority;
       authority.publisher = registration.identity;
       authority.scope = route_provenance::AuthorityScope::fabric();
+      // The attempt identity covers the whole command, so that two different commands never
+      // share one and the second is not refused as a changed repetition of the first.
+      route_provenance::CanonicalEncoder encoder;
+      encoder.add_string(1, arguments.command);
+      encoder.add_u64(2, registration.identity.publisher.value());
+      encoder.add_u64(3, registration.identity.boot.value());
+      encoder.add_u64(4, registration.identity.epoch.value());
+      encoder.add_u64(5, arguments.route);
+      encoder.add_string(6, arguments.key);
+      encoder.add_u64(7, arguments.target);
+      encoder.add_u64(8, arguments.node);
+      encoder.add_u64(9, arguments.generation);
+      encoder.add_u16(10, static_cast<std::uint16_t>(arguments.reason));
+      encoder.add_u16(11, static_cast<std::uint16_t>(arguments.edge));
       authority.attempt = route_provenance::MutationAttemptId::from_value(
-          (arguments.node == 0 ? 1 : arguments.node) * 100ULL + (arguments.target % 100ULL));
+          route_provenance::derive_id("rp.cli.attempt.v1", encoder));
       return authority;
     };
 
-    if (arguments.command == "lineage" && arguments.subcommand == "list") {
-      std::cout << "outcome=OK detail=online lineage listing is bounded by the coordinator query limit\n";
-      return 0;
-    }
     if (arguments.command == "lineage" && arguments.subcommand == "show") {
       const route_provenance::Result<route_provenance::LineageView> view =
           client.query_lineage(route_provenance::RouteLineageId::from_value(arguments.lineage));
@@ -315,6 +484,7 @@ int main(int argc, char** argv) {
     if (arguments.command == "provenance" && arguments.subcommand == "show") {
       route_provenance::QueryPayload query;
       query.node = route_provenance::ProvenanceNodeId::from_value(arguments.node);
+      query.bounds.max_depth = 1;
       const route_provenance::Result<std::vector<route_provenance::ProvenanceNode>> nodes =
           client.query_traversal(query);
       if (!nodes.has_value()) {
@@ -322,7 +492,14 @@ int main(int argc, char** argv) {
                   << " detail=" << nodes.detail() << "\n";
         return 3;
       }
-      print_nodes(nodes.value());
+      // The traversal answers with the record and its causes; only the record was asked for.
+      std::vector<route_provenance::ProvenanceNode> shown;
+      for (const route_provenance::ProvenanceNode& node : nodes.value()) {
+        if (node.id == query.node) {
+          shown.push_back(node);
+        }
+      }
+      print_nodes(shown);
       return 0;
     }
     if (arguments.command == "ancestry" || arguments.command == "descendants") {
@@ -345,9 +522,9 @@ int main(int argc, char** argv) {
     if (arguments.command == "cause") {
       route_provenance::QueryPayload query;
       query.node = route_provenance::ProvenanceNodeId::from_value(arguments.node);
-      const std::optional<route_provenance::ExplainMode> mode =
-          route_provenance::parse_explain_mode(arguments.mode);
-      query.mode = mode.value_or(route_provenance::ExplainMode::FullAncestry);
+      query.mode = arguments.mode;
+      query.bounds.max_depth = arguments.depth;
+      query.bounds.max_results = arguments.limit;
       const route_provenance::Result<route_provenance::Explanation> explanation = client.query_cause(query);
       if (!explanation.has_value()) {
         std::cout << "outcome=" << route_provenance::to_string(explanation.outcome())
@@ -381,20 +558,17 @@ int main(int argc, char** argv) {
     if (arguments.command == "supersede" || arguments.command == "replace") {
       route_provenance::PublicationPayload payload;
       payload.key = lineage_key;
-      payload.route_generation = route_provenance::RouteGeneration::from_value(arguments.lineage);
-      payload.reason = route_provenance::parse_reason_code(arguments.mode)
-                           .value_or(route_provenance::ReasonCode::RouteReplaced);
+      payload.route_generation = route_provenance::RouteGeneration::from_value(arguments.generation);
+      payload.reason = arguments.reason;
       payload.source = route_provenance::SourceClass::Administrative;
       payload.route_state_digest = route_provenance::Digest::hash("cli:supersede:" + key);
       payload.authority = context();
-      if (arguments.target != 0) {
-        route_provenance::EdgeSpec edge;
-        edge.type = route_provenance::EdgeType::Supersedes;
-        edge.target = route_provenance::ProvenanceNodeId::from_value(arguments.target);
-        edge.reason = payload.reason;
-        edge.source = payload.source;
-        payload.edges.push_back(edge);
-      }
+      route_provenance::EdgeSpec edge;
+      edge.type = route_provenance::EdgeType::Supersedes;
+      edge.target = route_provenance::ProvenanceNodeId::from_value(arguments.target);
+      edge.reason = payload.reason;
+      edge.source = payload.source;
+      payload.edges.push_back(edge);
       const route_provenance::Result<route_provenance::Publication> result = client.publish(payload);
       print_publication("supersede", result);
       return result.has_value() ? 0 : 3;
@@ -443,8 +617,7 @@ int main(int argc, char** argv) {
     if (arguments.command == "link") {
       route_provenance::LinkPayload payload;
       payload.key = lineage_key;
-      payload.type = route_provenance::parse_edge_type(arguments.mode)
-                         .value_or(route_provenance::EdgeType::AuthorizedBy);
+      payload.type = arguments.edge;
       payload.from = route_provenance::ProvenanceNodeId::from_value(arguments.target);
       payload.to = route_provenance::ProvenanceNodeId::from_value(arguments.node);
       payload.source = route_provenance::SourceClass::Administrative;
@@ -459,10 +632,6 @@ int main(int argc, char** argv) {
 
   // Offline commands operate on a store file through the recovery path: currentness reflects
   // post-restart reality, and history is preserved exactly.
-  if (arguments.store.empty()) {
-    usage();
-    return 2;
-  }
   route_provenance::Limits limits;
   ProvenanceStore store(limits);
   const Status loaded = load_store(arguments, store);
@@ -484,7 +653,9 @@ int main(int argc, char** argv) {
     const route_provenance::Result<route_provenance::Snapshot> after =
         other.snapshot(route_provenance::RouteLineageId::from_value(arguments.lineage));
     if (!before.has_value() || !after.has_value()) {
-      std::cout << "outcome=NODE_NOT_FOUND detail=snapshot unavailable\n";
+      const auto& failed = before.has_value() ? after : before;
+      std::cout << "outcome=" << route_provenance::to_string(failed.outcome())
+                << " detail=" << (before.has_value() ? "--store-b: " : "--store: ") << failed.detail() << "\n";
       return 3;
     }
     const route_provenance::Result<route_provenance::Diff> diff = store.diff(before.value(), after.value());
@@ -592,13 +763,15 @@ int main(int argc, char** argv) {
       nodes.push_back(entry.node);
     }
     print_nodes(nodes);
+    if (traversal.value().truncated) {
+      std::cout << "truncated=true\n";
+    }
     return 0;
   }
   if (arguments.command == "cause") {
     route_provenance::ExplainRequest request;
     request.subject = route_provenance::ProvenanceNodeId::from_value(arguments.node);
-    request.mode = route_provenance::parse_explain_mode(arguments.mode)
-                       .value_or(route_provenance::ExplainMode::FullAncestry);
+    request.mode = arguments.mode;
     request.max_depth = arguments.depth;
     request.max_nodes = arguments.limit;
     const route_provenance::Result<route_provenance::Explanation> explanation = store.explain(request);
@@ -632,4 +805,16 @@ int main(int argc, char** argv) {
   }
   usage();
   return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const int code = run(argc, argv);
+  std::cout.flush();
+  if (code == 0 && !std::cout) {
+    std::cerr << "the output could not be written\n";
+    return 3;
+  }
+  return code;
 }

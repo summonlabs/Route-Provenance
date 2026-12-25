@@ -1,5 +1,9 @@
 // Route Provenance - public store API: validation, publication, authority and sessions.
 #include <algorithm>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,10 +34,32 @@ namespace {
   return Status::ok();
 }
 
-[[nodiscard]] Status check_edge_specs(const std::vector<EdgeSpec>& specs) {
+/// A vector may have been built under other limits than those of this store.
+[[nodiscard]] Status check_evidence(const EvidenceVector& evidence, const Limits& limits) {
+  if (evidence.size() > limits.max_evidence_entries) {
+    return Status::failure(Outcome::ResourceLimit, "evidence vector exceeds max_evidence_entries");
+  }
+  return Status::ok();
+}
+
+[[nodiscard]] Status check_edge_specs(const std::vector<EdgeSpec>& specs, const Limits& limits) {
   for (const EdgeSpec& spec : specs) {
     if (!spec.target.valid()) {
       return Status::failure(Outcome::MalformedRequest, "derivation edge requires a valid target identity");
+    }
+    if (to_string(spec.type) == "UNKNOWN" || to_string(spec.reason) == "UNKNOWN" ||
+        to_string(spec.source) == "UNKNOWN") {
+      return Status::failure(Outcome::MalformedRequest,
+                             "derivation edge carries an undefined enumeration value");
+    }
+    if (edge_type_is_action_relation(spec.type)) {
+      // One end of these relations is the action itself, which only its own operation records.
+      return Status::failure(Outcome::InvalidDerivation,
+                             "administrative relations are recorded by administrative actions only");
+    }
+    const Status evidence = check_evidence(spec.evidence, limits);
+    if (!evidence.is_ok()) {
+      return evidence;
     }
   }
   return Status::ok();
@@ -121,22 +147,18 @@ Result<PublisherRecord> ProvenanceStore::register_publisher(PublisherIdentity id
     return Result<PublisherRecord>::failure(
         Outcome::Unauthorized, "publisher registration requires PublisherId, WorkerBootId and epoch");
   }
-  {
-    std::unique_lock<std::shared_mutex> lock(impl_->index_mutex);
-    if (!impl_->watermarks.epoch.valid()) {
-      impl_->watermarks.epoch = identity.epoch;
-    } else if (impl_->watermarks.epoch != identity.epoch) {
-      // A coordinator that recovered a durable store re-establishes epoch authority exactly
-      // once by presenting a strictly greater epoch. Anything else is a stale session.
-      const bool bootstrap =
-          impl_->recovered && !impl_->epoch_bootstrapped &&
-          identity.epoch.value() > impl_->watermarks.epoch.value();
-      if (!bootstrap) {
-        return Result<PublisherRecord>::failure(
-            Outcome::StaleEpoch, "publisher registration epoch is not the current coordinator epoch");
-      }
-      impl_->watermarks.epoch = identity.epoch;
-      impl_->epoch_bootstrapped = true;
+  // No publication may be under way while a session replaces another or the epoch is established.
+  std::unique_lock<std::mutex> gate(impl_->authority_gate);
+  std::unique_lock<std::shared_mutex> exclusive(impl_->authority_mutex);
+  const CoordinatorEpoch known_epoch = impl_->read_watermarks().epoch;
+  if (known_epoch.valid() && known_epoch != identity.epoch) {
+    // A coordinator that recovered a durable store re-establishes epoch authority exactly
+    // once by presenting a strictly greater epoch. Anything else is a stale session.
+    const bool bootstrap = impl_->recovered && !impl_->epoch_bootstrapped &&
+                           identity.epoch.value() > known_epoch.value();
+    if (!bootstrap) {
+      return Result<PublisherRecord>::failure(
+          Outcome::StaleEpoch, "publisher registration epoch is not the current coordinator epoch");
     }
   }
   if (scope.is_empty()) {
@@ -152,7 +174,13 @@ Result<PublisherRecord> ProvenanceStore::register_publisher(PublisherIdentity id
       return Result<PublisherRecord>::failure(
           Outcome::StaleWorker, "worker boot has been fenced and may never publish again");
     }
-    if (impl_->publishers.size() >= impl_->limits.max_publishers) {
+    const auto live = std::count_if(impl_->publishers.begin(), impl_->publishers.end(),
+                                    [&identity](const auto& entry) {
+                                      // A session of the same publisher is replaced, not added.
+                                      return entry.second.live &&
+                                             entry.first.publisher != identity.publisher;
+                                    });
+    if (static_cast<std::uint64_t>(live) >= impl_->limits.max_publishers) {
       return Result<PublisherRecord>::failure(Outcome::ResourceLimit, "max_publishers reached");
     }
     for (auto& entry : impl_->publishers) {
@@ -170,17 +198,28 @@ Result<PublisherRecord> ProvenanceStore::register_publisher(PublisherIdentity id
     record.live = true;
     impl_->publishers[PublisherKey{identity.publisher, identity.boot}] = record;
   }
-  for (const WorkerBootId& boot : superseded) {
-    std::vector<ProvenanceNodeId> affected;
-    {
-      std::shared_lock<std::shared_mutex> lock(impl_->index_mutex);
-      const auto it = impl_->boot_index.find(boot);
-      if (it != impl_->boot_index.end()) {
-        affected.assign(it->second.begin(), it->second.end());
+  std::vector<ProvenanceNodeId> affected;
+  {
+    // Only an accepted registration establishes the epoch.
+    std::unique_lock<std::shared_mutex> lock(impl_->index_mutex);
+    impl_->watermarks.epoch = identity.epoch;
+    impl_->epoch_bootstrapped = impl_->epoch_bootstrapped || impl_->recovered;
+    if (known_epoch.valid() && known_epoch != identity.epoch) {
+      for (const auto& entry : impl_->node_owner) {
+        affected.push_back(entry.first);
+      }
+    } else {
+      for (const WorkerBootId& boot : superseded) {
+        const auto it = impl_->boot_index.find(boot);
+        if (it != impl_->boot_index.end()) {
+          affected.insert(affected.end(), it->second.begin(), it->second.end());
+        }
       }
     }
-    impl_->reevaluate_index(affected);
   }
+  exclusive.unlock();
+  gate.unlock();
+  impl_->reevaluate_index(affected);
   return Result<PublisherRecord>::ok(record);
 }
 
@@ -204,14 +243,19 @@ Status ProvenanceStore::fence_publisher(PublisherId publisher, WorkerBootId boot
   if (!identity.is_ok()) {
     return identity;
   }
+  // Publications of the boot that are under way finish first; none commits after the fence.
+  std::unique_lock<std::mutex> gate(impl_->authority_gate);
+  std::unique_lock<std::shared_mutex> exclusive(impl_->authority_mutex);
   const DependencyWatermarks marks = impl_->read_watermarks();
   if (!marks.epoch.valid() || authority.publisher.epoch != marks.epoch) {
     return Status::failure(Outcome::StaleEpoch, "fencing epoch is not the current coordinator epoch");
   }
-  if (!impl_->publisher_is_live(authority.publisher.publisher, authority.publisher.boot)) {
+  const std::optional<PublisherRecord> session =
+      impl_->find_publisher(authority.publisher.publisher, authority.publisher.boot);
+  if (!session.has_value() || !session->live) {
     return Status::failure(Outcome::StaleWorker, "fencing requires a live administrative session");
   }
-  if (authority.scope.kind() != ScopeKind::Fabric) {
+  if (authority.scope.kind() != ScopeKind::Fabric || session->scope.kind() != ScopeKind::Fabric) {
     return Status::failure(Outcome::Unauthorized, "fencing requires explicit fabric authority scope");
   }
   bool found = false;
@@ -235,6 +279,8 @@ Status ProvenanceStore::fence_publisher(PublisherId publisher, WorkerBootId boot
       affected.assign(it->second.begin(), it->second.end());
     }
   }
+  exclusive.unlock();
+  gate.unlock();
   impl_->reevaluate_index(affected);
   return Status::ok(Outcome::Updated, "publisher boot fenced");
 }
@@ -270,26 +316,44 @@ Status ProvenanceStore::notify_dependency(const DependencyNotification& notifica
   if (!identity.is_ok()) {
     return identity;
   }
+  // Publications under way finish first; none is committed against a dependency that moved.
+  std::unique_lock<std::mutex> gate(impl_->authority_gate);
+  std::unique_lock<std::shared_mutex> exclusive(impl_->authority_mutex);
   const DependencyWatermarks marks = impl_->read_watermarks();
   if (!marks.epoch.valid() || notification.authority.publisher.epoch != marks.epoch) {
     return Status::failure(Outcome::StaleEpoch, "dependency notification epoch is not current");
   }
-  if (!impl_->publisher_is_live(notification.authority.publisher.publisher,
-                                notification.authority.publisher.boot)) {
+  const std::optional<PublisherRecord> session = impl_->find_publisher(
+      notification.authority.publisher.publisher, notification.authority.publisher.boot);
+  if (!session.has_value() || !session->live) {
     return Status::failure(Outcome::StaleWorker, "dependency notification requires a live session");
   }
-  if (notification.authority.scope.kind() != ScopeKind::Fabric) {
+  if (notification.authority.scope.kind() != ScopeKind::Fabric ||
+      session->scope.kind() != ScopeKind::Fabric) {
     return Status::failure(Outcome::Unauthorized,
                            "dependency notifications require explicit fabric authority scope");
+  }
+  if (notification.kind == DependencyKind::WorkerFence) {
+    if (!notification.publisher.valid() || !notification.boot.valid()) {
+      return Status::failure(Outcome::MalformedRequest, "worker fence requires publisher and boot");
+    }
+    if (!impl_->find_publisher(notification.publisher, notification.boot).has_value()) {
+      return Status::failure(Outcome::NodeNotFound, "publisher boot is not registered");
+    }
   }
 
   std::vector<ProvenanceNodeId> affected;
   Outcome outcome = Outcome::Updated;
   {
     std::unique_lock<std::shared_mutex> lock(impl_->index_mutex);
-    const auto collect = [&affected](const auto& index, const auto& value) {
-      for (auto it = index.begin(); it != index.end() && it->first < value; ++it) {
-        affected.insert(affected.end(), it->second.begin(), it->second.end());
+    if (!impl_->watermarks.store_generation.try_next().has_value()) {
+      return Status::failure(Outcome::ResourceLimit, "store generation exhausted");
+    }
+    // A record bound to a later generation than the announced one is as stale as an earlier one,
+    // and becomes current when the announcement reaches it.
+    const auto collect = [&affected](const auto& index) {
+      for (const auto& entry : index) {
+        affected.insert(affected.end(), entry.second.begin(), entry.second.end());
       }
     };
     switch (notification.kind) {
@@ -308,7 +372,7 @@ Status ProvenanceStore::notify_dependency(const DependencyNotification& notifica
                                    "path authority generation would decrease");
           }
         }
-        collect(impl_->path_authority_index, notification.path_authority_generation);
+        collect(impl_->path_authority_index);
         impl_->watermarks.path_authority_generation = notification.path_authority_generation;
         break;
       }
@@ -325,7 +389,7 @@ Status ProvenanceStore::notify_dependency(const DependencyNotification& notifica
             return Status::failure(Outcome::InvalidSourceGeneration, "policy generation would decrease");
           }
         }
-        collect(impl_->policy_index, notification.policy_generation);
+        collect(impl_->policy_index);
         impl_->watermarks.policy_generation = notification.policy_generation;
         break;
       }
@@ -342,7 +406,7 @@ Status ProvenanceStore::notify_dependency(const DependencyNotification& notifica
             return Status::failure(Outcome::InvalidSourceGeneration, "evidence generation would decrease");
           }
         }
-        collect(impl_->evidence_index, notification.evidence_generation);
+        collect(impl_->evidence_index);
         impl_->watermarks.evidence_generation = notification.evidence_generation;
         break;
       }
@@ -377,36 +441,25 @@ Status ProvenanceStore::notify_dependency(const DependencyNotification& notifica
             Outcome::MalformedRequest,
             "route advance is recorded by publishing the route generation, not by notification");
       }
-      case DependencyKind::WorkerFence: {
-        if (!notification.publisher.valid() || !notification.boot.valid()) {
-          return Status::failure(Outcome::MalformedRequest, "worker fence requires publisher and boot");
-        }
+      case DependencyKind::WorkerFence:
         break;
-      }
     }
     bool advanced = true;
     static_cast<void>(impl_->next_store_generation(advanced));
-    if (!advanced) {
-      return Status::failure(Outcome::ResourceLimit, "store generation exhausted");
-    }
   }
 
   if (notification.kind == DependencyKind::EpochAdvance ||
       notification.kind == DependencyKind::WorkerFence) {
     if (notification.kind == DependencyKind::WorkerFence) {
-      bool found = false;
-      {
-        std::lock_guard<std::mutex> lock(impl_->publisher_mutex);
-        const auto it = impl_->publishers.find(PublisherKey{notification.publisher, notification.boot});
-        if (it != impl_->publishers.end()) {
-          it->second.live = false;
-          found = true;
-        }
-      }
-      if (!found) {
-        return Status::failure(Outcome::NodeNotFound, "publisher boot is not registered");
+      std::lock_guard<std::mutex> lock(impl_->publisher_mutex);
+      const auto it = impl_->publishers.find(PublisherKey{notification.publisher, notification.boot});
+      if (it != impl_->publishers.end()) {
+        // As with fence_publisher, the boot may never publish again.
+        it->second.live = false;
+        it->second.fenced = true;
       }
     }
+
     // Every record whose liveness depended on the old epoch or on the fenced boot is
     // re-evaluated. Records of other publishers and epochs are untouched.
     std::shared_lock<std::shared_mutex> lock(impl_->index_mutex);
@@ -421,6 +474,8 @@ Status ProvenanceStore::notify_dependency(const DependencyNotification& notifica
       }
     }
   }
+  exclusive.unlock();
+  gate.unlock();
   impl_->reevaluate_index(affected);
   return Status::ok(outcome, "dependency watermark updated");
 }
@@ -471,9 +526,13 @@ namespace {
   if (!bindings.is_ok()) {
     return fail_normalized(bindings);
   }
-  const Status specs = check_edge_specs(request.edges);
+  const Status specs = check_edge_specs(request.edges, limits);
   if (!specs.is_ok()) {
     return fail_normalized(specs);
+  }
+  const Status evidence = check_evidence(request.evidence, limits);
+  if (!evidence.is_ok()) {
+    return fail_normalized(evidence);
   }
   NormalizedPublication normalized;
   normalized.kind = PublishKind::RouteState;
@@ -519,6 +578,10 @@ namespace {
     return Result<NormalizedPublication>::failure(
         Outcome::MalformedRequest, "declaration binds a route generation without a route identity");
   }
+  const Status evidence = check_evidence(request.evidence, limits);
+  if (!evidence.is_ok()) {
+    return fail_normalized(evidence);
+  }
   NormalizedPublication normalized;
   normalized.kind = PublishKind::Declaration;
   normalized.key = request.key;
@@ -555,6 +618,10 @@ namespace {
   const Status bindings = validate_bindings(request.reason, request.bindings);
   if (!bindings.is_ok()) {
     return fail_normalized(bindings);
+  }
+  const Status evidence = check_evidence(request.evidence, limits);
+  if (!evidence.is_ok()) {
+    return fail_normalized(evidence);
   }
   NormalizedPublication normalized;
   normalized.kind = kind;
@@ -599,6 +666,10 @@ namespace {
   const Status bindings = validate_bindings(request.reason, request.bindings);
   if (!bindings.is_ok()) {
     return fail_normalized(bindings);
+  }
+  const Status evidence = check_evidence(request.evidence, limits);
+  if (!evidence.is_ok()) {
+    return fail_normalized(evidence);
   }
   NormalizedPublication normalized;
   normalized.kind = PublishKind::Correction;
@@ -652,6 +723,10 @@ namespace {
   if (!link_type_is_supported(request.type)) {
     return Result<NormalizedPublication>::failure(
         Outcome::MalformedRequest, "unsupported link relation for LINK_DERIVATION");
+  }
+  const Status evidence = check_evidence(request.evidence, limits);
+  if (!evidence.is_ok()) {
+    return fail_normalized(evidence);
   }
   NormalizedPublication normalized;
   normalized.kind = PublishKind::Link;
@@ -795,51 +870,8 @@ Result<PublicationSession> ProvenanceStore::begin_publication(const PublishRoute
 
 Result<Publication> ProvenanceStore::commit_session(const DependencySnapshot& snapshot,
                                                     const NormalizedPublication& request) {
-  const DependencyWatermarks marks = impl_->read_watermarks();
-  const std::shared_ptr<Lineage> lineage = impl_->find_lineage(derive_lineage_id(request.key));
-  if (lineage != nullptr) {
-    std::shared_lock<std::shared_mutex> lock(lineage->mutex);
-    if (request.kind == PublishKind::RouteState &&
-        lineage->state.current_route_generation != snapshot.route_generation) {
-      return Result<Publication>::failure(
-          Outcome::StaleRoute, "route generation advanced while the derivation was being built");
-    }
-  } else if (snapshot.lineage_generation.valid()) {
-    return Result<Publication>::failure(Outcome::StaleLineageGeneration,
-                                        "lineage disappeared while the derivation was being built");
-  }
-  if (marks.path_authority_generation != snapshot.path_authority_generation) {
-    return Result<Publication>::failure(
-        Outcome::StalePathAuthority, "path authority advanced while the derivation was being built");
-  }
-  if (marks.policy_generation != snapshot.policy_generation) {
-    return Result<Publication>::failure(Outcome::StalePolicy,
-                                        "policy advanced while the derivation was being built");
-  }
-  if (marks.evidence_generation != snapshot.evidence_generation) {
-    return Result<Publication>::failure(Outcome::StaleEvidence,
-                                        "evidence advanced while the derivation was being built");
-  }
-  if (marks.plan_generation != snapshot.plan_generation) {
-    return Result<Publication>::failure(Outcome::StalePlan,
-                                        "convergence plan advanced while the derivation was being built");
-  }
-  if (lineage != nullptr) {
-    std::shared_lock<std::shared_mutex> lock(lineage->mutex);
-    if (lineage->state.lineage_generation != snapshot.lineage_generation) {
-      return Result<Publication>::failure(
-          Outcome::StaleLineageGeneration, "lineage state advanced while the derivation was being built");
-    }
-  }
-  if (marks.epoch != snapshot.epoch) {
-    return Result<Publication>::failure(Outcome::StaleEpoch,
-                                        "coordinator epoch advanced while the derivation was being built");
-  }
-  if (marks.store_generation != snapshot.store_generation) {
-    return Result<Publication>::failure(
-        Outcome::StaleStoreGeneration, "store state advanced while the derivation was being built");
-  }
-  return impl_->commit(request);
+  // The captured dependencies are compared under the locks the commit itself holds.
+  return impl_->commit(request, &snapshot);
 }
 
 PublicationSession::PublicationSession(ProvenanceStore* store,
@@ -877,8 +909,9 @@ Result<Publication> PublicationSession::commit() {
     return Result<Publication>::failure(Outcome::MalformedRequest,
                                         "publication session has already been committed");
   }
-  committed_ = true;
-  return store_->commit_session(snapshot_, state_->normalized);
+  Result<Publication> result = store_->commit_session(snapshot_, state_->normalized);
+  committed_ = result.has_value();
+  return result;
 }
 
 }  // namespace route_provenance

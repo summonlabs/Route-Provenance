@@ -426,7 +426,6 @@ RP_TEST(distributed, real_coordinator_restart_preserves_lineage_and_advances_epo
   RP_REQUIRE_TRUE(before.open(first));
   const auto original = before.client->query_lineage(lineage);
   RP_REQUIRE_HAS_VALUE(original);
-  const Digest original_digest = original.value().digest;
   before.client->close();
 
   // Persist and hard-kill the coordinator.
